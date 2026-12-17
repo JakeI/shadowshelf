@@ -1,0 +1,1047 @@
+#!/usr/bin/env python3
+"""Remote queue/worker controller for shadowshelf conversion on Windows.
+
+This file is uploaded by ``shadowshelf push`` next to
+``shadowshelf_docling_worker.py`` and run with the remote server's GPU-enabled
+Python interpreter.  It keeps all temporary conversion artefacts inside the
+configured remote root directory (incoming/, jobs/, out/, logs/, tmp/,
+workers/, locks/).
+
+Subcommands:
+  worker --root DIR              process queued jobs (started detached by push)
+  start  --root DIR --workers N  ensure N detached workers are running
+  status --root DIR              print JSON status of workers and all jobs
+  ack    --root DIR --key KEY    remove a completed output after local pull
+  drop   --root DIR --key KEY    remove all remote traces of a job
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import zipfile
+from pathlib import Path
+
+import shadowshelf_docling_worker as dw
+
+_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+            os.rename(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_write_json(path: Path, obj: dict) -> None:
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _ensure_layout(root: Path) -> None:
+    for name in ("incoming", "jobs", "out", "logs", "tmp", "workers", "locks"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok and code.value == STILL_ACTIVE)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+_ASSET_FILE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _chunk_asset_dir(chunk_path: Path) -> Path:
+    return chunk_path.with_name(f"{chunk_path.stem}.assets")
+
+
+def _chunk_asset_manifest(chunk_path: Path) -> Path:
+    return chunk_path.with_suffix(".assets.json")
+
+
+def _load_chunk_asset_manifest(chunk_path: Path) -> list[str]:
+    manifest_path = _chunk_asset_manifest(chunk_path)
+    try:
+        obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"missing/invalid asset manifest {manifest_path.name}: {exc}")
+    files = obj.get("files") if isinstance(obj, dict) else None
+    if not isinstance(files, list):
+        raise RuntimeError(f"invalid asset manifest {manifest_path.name}")
+    asset_dir = _chunk_asset_dir(chunk_path)
+    out: list[str] = []
+    for raw in files:
+        name = str(raw)
+        if not _ASSET_FILE_RE.fullmatch(name) or name.startswith("."):
+            raise RuntimeError(f"unsafe asset filename {name!r} in {manifest_path.name}")
+        path = asset_dir / name
+        try:
+            ok = path.exists() and path.stat().st_size > 0
+        except OSError:
+            ok = False
+        if not ok:
+            raise RuntimeError(f"missing asset file {name} for {chunk_path.name}")
+        out.append(name)
+    return sorted(set(out))
+
+
+def _validate_chunk_files(chunk_path: Path) -> bool:
+    try:
+        if not (chunk_path.exists() and chunk_path.stat().st_size > 0):
+            return False
+        _load_chunk_asset_manifest(chunk_path)
+        return True
+    except Exception:
+        return False
+
+
+def _acquire_file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+b")
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"x")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except Exception:
+        fh.close()
+        return None
+
+
+def _release_file_lock(fh) -> None:
+    try:
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+    finally:
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+def _acquire_job_lock(root: Path, key: str):
+    return _acquire_file_lock(root / "locks" / f"{key}.lock")
+
+
+def _worker_status_path(root: Path, pid: int) -> Path:
+    return root / "workers" / f"{int(pid)}.json"
+
+
+def _active_workers(root: Path) -> list[dict]:
+    workers_dir = root / "workers"
+    if not workers_dir.exists():
+        return []
+    active: list[dict] = []
+    for path in workers_dir.glob("*.json"):
+        rec = _read_json(path)
+        if not rec:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        try:
+            pid = int(rec.get("pid") or path.stem)
+        except Exception:
+            pid = 0
+        if not _pid_alive(pid):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        rec["pid"] = pid
+        active.append(rec)
+    active.sort(key=lambda r: int(r.get("pid") or 0))
+    return active
+
+
+def _apply_worker_priority(priority: str) -> str:
+    requested = str(priority or "below_normal").strip().lower().replace("-", "_")
+    if requested in ("belownormal", "below"):
+        requested = "below_normal"
+    if requested not in ("normal", "below_normal", "idle"):
+        requested = "below_normal"
+    if os.name == "nt":
+        constants = {"idle": 0x40, "below_normal": 0x4000, "normal": 0x20}
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.SetPriorityClass.restype = ctypes.c_int
+            handle = kernel32.GetCurrentProcess()
+            ok = kernel32.SetPriorityClass(handle, constants[requested])
+            return requested if ok else "normal"
+        except Exception:
+            return "normal"
+    try:
+        nice_value = {"normal": 0, "below_normal": 10, "idle": 19}[requested]
+        if nice_value:
+            os.nice(nice_value)
+        return requested
+    except Exception:
+        return "normal"
+
+def _chunk_ranges(page_count: int, chunk_pages: int) -> list[tuple[int, int]]:
+    if page_count <= 0:
+        return [(1, 0)]
+    step = max(1, int(chunk_pages))
+    return [
+        (first, min(page_count, first + step - 1))
+        for first in range(1, page_count + 1, step)
+    ]
+
+
+def _chunk_filename(index: int, first: int, last: int) -> str:
+    return f"chunk-{index:05d}-{first:06d}-{last:06d}.md"
+
+
+def _prepare_job_chunks(
+    root: Path, key: str, manifest: dict
+) -> tuple[Path, list[Path], list[tuple[int, int, int, Path]]]:
+    page_count = int(manifest.get("page_count") or 0)
+    chunk_pages = int((manifest.get("pipeline") or {}).get("chunk_pages") or 20)
+    ranges = _chunk_ranges(page_count, chunk_pages)
+    job_dir = root / "jobs" / key
+    meta_path = job_dir / "chunk-meta.json"
+    wanted = {
+        "format": 2,
+        "attachment_key": key,
+        "source_size": int(manifest.get("source_size") or 0),
+        "source_mtime_ns": int(manifest.get("source_mtime_ns") or 0),
+        "engine_version": str(manifest.get("engine_version") or ""),
+        "page_count": page_count,
+        "chunk_pages": chunk_pages,
+        "ranges": [list(r) for r in ranges],
+    }
+    reset = False
+    try:
+        existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        if existing != wanted:
+            reset = True
+    except Exception:
+        reset = True
+    if reset:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_raw(meta_path, wanted)
+    else:
+        job_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    missing: list[tuple[int, int, int, Path]] = []
+    expected = {meta_path.name}
+    for idx, (first, last) in enumerate(ranges):
+        name = _chunk_filename(idx, first, last)
+        p = job_dir / name
+        paths.append(p)
+        expected.add(name)
+        expected.add(_chunk_asset_manifest(p).name)
+        expected.add(_chunk_asset_dir(p).name)
+        if not _validate_chunk_files(p):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+            try:
+                mp = _chunk_asset_manifest(p)
+                if mp.exists():
+                    mp.unlink()
+            except OSError:
+                pass
+            shutil.rmtree(_chunk_asset_dir(p), ignore_errors=True)
+            missing.append((idx, first, last, p))
+    for p in list(job_dir.iterdir()):
+        if p.name in expected:
+            continue
+        if p.name.startswith("chunk-"):
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    return job_dir, paths, missing
+
+def _write_json_raw(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_worker_status(root: Path, pid: int, **fields) -> None:
+    path = _worker_status_path(root, pid)
+    existing = _read_json(path) or {}
+    if "started_at" not in existing:
+        existing["started_at"] = _now_iso()
+    existing.update({"pid": int(pid), "updated_at": _now_iso(), **fields})
+    _atomic_write_json(path, existing)
+
+
+def _log(msg: str) -> None:
+    print(f"[{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _converter_config(manifest: dict) -> dict:
+    p = manifest.get("pipeline") or {}
+    return {
+        "threads": int(p.get("threads") or 4),
+        "do_ocr": bool(p.get("ocr", True)),
+        "ocr_lang": str(p.get("ocr_lang") or "eng+deu"),
+        "do_formula": bool(p.get("formula", True)),
+        "formula_max_tokens": int(p.get("formula_max_tokens") or 512),
+        "device": str(p.get("device") or "cpu"),
+        "batch_size": int(p.get("batch_size") or 4),
+        "tesseract_cmd": p.get("tesseract_cmd") or None,
+        "tessdata_prefix": p.get("tessdata_prefix") or None,
+        "extract_images": bool(p.get("image_assets", True)),
+    }
+
+
+def _load_cached_converter(converters: dict, manifest: dict):
+    cfg = _converter_config(manifest)
+    key = tuple(sorted(cfg.items()))
+    conv = converters.get(key)
+    if conv is None:
+        from docling.datamodel.accelerator_options import AcceleratorOptions  # noqa: F401
+
+        device = cfg["device"]
+        if device.startswith("cuda"):
+            try:
+                import torch
+
+                if not torch.cuda.is_available():
+                    _log("CUDA requested but not available; falling back to CPU")
+                    cfg = dict(cfg, device="cpu")
+                    key = tuple(sorted(cfg.items()))
+            except Exception:
+                _log("torch unavailable while checking CUDA; falling back to CPU")
+                cfg = dict(cfg, device="cpu")
+                key = tuple(sorted(cfg.items()))
+        _log(f"loading Docling converter config={cfg}")
+        conv = dw.load_converter(**cfg)
+        converters[key] = conv
+    return conv
+
+
+def _write_out_error(root: Path, key: str, manifest: dict, error: str, duration: float) -> None:
+    obj = {
+        "attachment_key": key,
+        "state": "error",
+        "error": error,
+        "engine_version": manifest.get("engine_version"),
+        "source_size": manifest.get("source_size"),
+        "source_mtime_ns": manifest.get("source_mtime_ns"),
+        "page_count": manifest.get("page_count"),
+        "duration": duration,
+        "updated_at": _now_iso(),
+    }
+    _atomic_write_json(root / "out" / f"{key}.json", obj)
+
+
+def _process_job(
+    root: Path,
+    key: str,
+    manifest: dict,
+    converters: dict,
+    *,
+    priority: str = "below_normal",
+) -> None:
+    incoming_pdf = root / "incoming" / f"{key}.pdf"
+    incoming_json = root / "incoming" / f"{key}.json"
+    out_md = root / "out" / f"{key}.md"
+    out_json = root / "out" / f"{key}.json"
+    out_zip = root / "out" / f"{key}.assets.zip"
+    pid = os.getpid()
+    started = time.monotonic()
+    started_at = _now_iso()
+    job_status_path = root / "jobs" / key / "status.json"
+    try:
+        if not key or not _KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid attachment key: {key!r}")
+        if not incoming_pdf.exists():
+            raise FileNotFoundError(f"incoming PDF missing: {incoming_pdf}")
+        converter = _load_cached_converter(converters, manifest)
+        pipeline = manifest.get("pipeline") or {}
+        asset_name = str(
+            manifest.get("asset_name") or manifest.get("citekey") or key
+        )
+        asset_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", asset_name).strip(".") or key
+        asset_prefix = f"assets/{asset_name}"
+        image_ocr = bool(pipeline.get("image_ocr", True))
+        ocr_lang = str(pipeline.get("ocr_lang") or "eng+deu")
+        tesseract_cmd = pipeline.get("tesseract_cmd") or None
+        tessdata_prefix = pipeline.get("tessdata_prefix") or None
+        job_dir, paths, missing = _prepare_job_chunks(root, key, manifest)
+        total = len(paths)
+        done = total - len(missing)
+        status = {
+            "attachment_key": key,
+            "state": "running",
+            "chunks_done": done,
+            "chunks_total": total,
+            "started_at": started_at,
+            "updated_at": _now_iso(),
+            "duration": 0.0,
+            "engine_version": manifest.get("engine_version"),
+            "source_size": manifest.get("source_size"),
+            "source_mtime_ns": manifest.get("source_mtime_ns"),
+            "page_count": manifest.get("page_count"),
+            "worker_pid": pid,
+        }
+        _atomic_write_json(job_status_path, status)
+        _write_worker_status(
+            root,
+            pid,
+            priority=priority,
+            state="running",
+            current_key=key,
+            chunks_done=done,
+            chunks_total=total,
+            started_at=started_at,
+            worker_pid=pid,
+        )
+        _log(f"job {key}: {done}/{total} chunks already cached, {len(missing)} to convert")
+        for idx, first, last, out_path in missing:
+            _log(f"job {key}: chunk {idx + 1}/{total} pages {first}-{last}")
+            res = dw.convert_chunk(
+                converter,
+                {
+                    "pdf": str(incoming_pdf),
+                    "first": first,
+                    "last": last,
+                    "out": str(out_path),
+                    "asset_dir": str(_chunk_asset_dir(out_path)),
+                    "asset_rel_prefix": asset_prefix,
+                    "image_ocr": image_ocr,
+                    "ocr_lang": ocr_lang,
+                    "tesseract_cmd": tesseract_cmd,
+                    "tessdata_prefix": tessdata_prefix,
+                },
+            )
+            if not _validate_chunk_files(out_path):
+                raise RuntimeError(
+                    f"docling produced incomplete chunk output/assets for {out_path.name}"
+                )
+            done += 1
+            duration = time.monotonic() - started
+            status.update(
+                {
+                    "chunks_done": done,
+                    "chunks_total": total,
+                    "duration": duration,
+                    "updated_at": _now_iso(),
+                }
+            )
+            _atomic_write_json(job_status_path, status)
+            _write_worker_status(
+                root,
+                pid,
+                priority=priority,
+                state="running",
+                current_key=key,
+                chunks_done=done,
+                chunks_total=total,
+                started_at=started_at,
+            )
+            _log(
+                f"job {key}: chunk {idx + 1}/{total} done in "
+                f"{float(res.get('elapsed') or 0):.1f}s"
+            )
+        parts = []
+        asset_files: dict[str, Path] = {}
+        for p in paths:
+            if not _validate_chunk_files(p):
+                raise RuntimeError(f"missing or invalid chunk files {p.name}")
+            parts.append(p.read_text(encoding="utf-8").strip())
+            for name in _load_chunk_asset_manifest(p):
+                if name in asset_files:
+                    raise RuntimeError(f"duplicate figure asset filename {name}")
+                asset_files[name] = _chunk_asset_dir(p) / name
+        body = dw.clean_docling_markdown("\n\n".join(x for x in parts if x))
+        tmp_zip = out_zip.with_name(
+            f".{out_zip.name}.tmp-{pid}-{time.time_ns()}"
+        )
+        try:
+            with zipfile.ZipFile(
+                tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+            ) as zf:
+                for name, src in sorted(asset_files.items()):
+                    zf.write(src, arcname=name)
+            try:
+                os.replace(tmp_zip, out_zip)
+            except OSError:
+                try:
+                    if out_zip.exists():
+                        out_zip.unlink()
+                except OSError:
+                    pass
+                os.rename(tmp_zip, out_zip)
+        finally:
+            try:
+                if tmp_zip.exists():
+                    tmp_zip.unlink()
+            except OSError:
+                pass
+        _atomic_write_text(out_md, body)
+        duration = time.monotonic() - started
+        _atomic_write_json(
+            out_json,
+            {
+                "attachment_key": key,
+                "state": "done",
+                "engine_version": manifest.get("engine_version"),
+                "source_size": manifest.get("source_size"),
+                "source_mtime_ns": manifest.get("source_mtime_ns"),
+                "page_count": manifest.get("page_count"),
+                "chunks_done": total,
+                "chunks_total": total,
+                "duration": duration,
+                "chars": len(body),
+                "figures": len(asset_files),
+                "assets_zip": out_zip.name,
+                "assets_count": len(asset_files),
+                "completed_at": _now_iso(),
+                "updated_at": _now_iso(),
+            },
+        )
+        # Free server-side temporary artefacts; out/ remains until local pull.
+        shutil.rmtree(job_dir, ignore_errors=True)
+        for p in (incoming_pdf, incoming_json):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        _log(f"job {key}: done, {len(body)} chars, {len(asset_files)} assets, {duration:.1f}s")
+        _write_worker_status(
+            root,
+            pid,
+            priority=priority,
+            state="idle",
+            current_key=None,
+            chunks_done=0,
+            chunks_total=0,
+        )
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=12)}"
+        duration = time.monotonic() - started
+        _log(f"job {key}: ERROR {err}")
+        try:
+            _atomic_write_json(
+                job_status_path,
+                {
+                    "attachment_key": key,
+                    "state": "error",
+                    "error": err,
+                    "duration": duration,
+                    "updated_at": _now_iso(),
+                    "worker_pid": pid,
+                },
+            )
+        except Exception:
+            pass
+        try:
+            _write_out_error(root, key, manifest, err, duration)
+            for p in (out_md, out_zip):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        # Remove pending input so the worker does not loop on a failed job; job
+        # chunks remain for a later retry if push uploads it again.
+        for p in (incoming_pdf, incoming_json):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        _write_worker_status(
+            root,
+            pid,
+            priority=priority,
+            state="idle",
+            current_key=None,
+            last_error=f"{key}: {err.splitlines()[0] if err else ''}",
+        )
+
+def _pending_manifests(root: Path) -> list[tuple[Path, dict]]:
+    items: list[tuple[float, Path, dict]] = []
+    incoming = root / "incoming"
+    if not incoming.exists():
+        return []
+    for mpath in incoming.glob("*.json"):
+        manifest = _read_json(mpath)
+        if not manifest:
+            continue
+        key = str(manifest.get("attachment_key") or mpath.stem)
+        if not _KEY_RE.fullmatch(key):
+            continue
+        out_json = root / "out" / f"{key}.json"
+        out_md = root / "out" / f"{key}.md"
+        out_zip = root / "out" / f"{key}.assets.zip"
+        existing = _read_json(out_json) if out_json.exists() else None
+        done_ok = bool(existing and existing.get("state") == "done" and out_md.exists())
+        if done_ok:
+            zip_name = str(existing.get("assets_zip") or out_zip.name)
+            if int(existing.get("assets_count") or 0) > 0 or existing.get("assets_zip"):
+                done_ok = (root / "out" / zip_name).exists()
+        if done_ok:
+            # Duplicate upload of an already completed job.
+            for p in (mpath, root / "incoming" / f"{key}.pdf"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            continue
+        if existing and existing.get("state") in ("done", "error"):
+            for p in (out_json, out_md, out_zip):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+        try:
+            mtime = mpath.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        items.append((mtime, mpath, manifest))
+    items.sort(key=lambda x: (x[0], x[1].name))
+    return [(p, m) for _, p, m in items]
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    _ensure_layout(root)
+    # Keep model loading local; setup pre-caches the models on the server.
+    # Keep all caches and temporary conversion files inside the shadowshelf
+    # project directory on the server.
+    os.environ.setdefault("HF_HOME", str(root / ".cache" / "huggingface"))
+    tmp_dir = root / "tmp"
+    for env_name in ("TMPDIR", "TEMP", "TMP"):
+        os.environ[env_name] = str(tmp_dir)
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+    os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+    pid = os.getpid()
+    actual_priority = _apply_worker_priority(
+        getattr(args, "priority", "below_normal")
+    )
+    _write_worker_status(
+        root,
+        pid,
+        priority=actual_priority,
+        state="starting",
+        current_key=None,
+        chunks_done=0,
+        chunks_total=0,
+    )
+    _log(
+        f"worker started pid={pid} priority={actual_priority} root={root}"
+    )
+    converters: dict = {}
+    try:
+        while True:
+            did_work = False
+            for mpath, manifest in _pending_manifests(root):
+                key = str(manifest.get("attachment_key") or mpath.stem)
+                if not _KEY_RE.fullmatch(key):
+                    continue
+                lock = _acquire_job_lock(root, key)
+                if lock is None:
+                    continue
+                try:
+                    if not mpath.exists():
+                        continue
+                    existing = _read_json(root / "out" / f"{key}.json")
+                    if (
+                        existing
+                        and existing.get("state") == "done"
+                        and (root / "out" / f"{key}.md").exists()
+                    ):
+                        continue
+                    did_work = True
+                    _process_job(
+                        root,
+                        key,
+                        manifest,
+                        converters,
+                        priority=actual_priority,
+                    )
+                finally:
+                    _release_file_lock(lock)
+                break
+            if did_work:
+                continue
+            _write_worker_status(
+                root,
+                pid,
+                priority=actual_priority,
+                state="idle",
+                current_key=None,
+                chunks_done=0,
+                chunks_total=0,
+            )
+            # Stay around briefly for newly pushed jobs. If another worker
+            # still has pending/claimed work, remain available for the next
+            # job as well.
+            saw_pending = False
+            for _ in range(5):
+                time.sleep(1.0)
+                if _pending_manifests(root):
+                    saw_pending = True
+                    break
+            if saw_pending:
+                continue
+            break
+        return 0
+    finally:
+        try:
+            path = _worker_status_path(root, pid)
+            if path.exists():
+                path.unlink()
+        except Exception:
+            pass
+        _log(f"worker stopped pid={pid}")
+
+def _status_obj(root: Path) -> dict:
+    active = _active_workers(root)
+    workers: list[dict] = []
+    for rec in active:
+        workers.append(
+            {
+                "running": True,
+                "pid": rec.get("pid"),
+                "state": rec.get("state") or "running",
+                "priority": rec.get("priority"),
+                "current_key": rec.get("current_key"),
+                "chunks_done": rec.get("chunks_done"),
+                "chunks_total": rec.get("chunks_total"),
+                "last_error": rec.get("last_error"),
+                "started_at": rec.get("started_at"),
+                "updated_at": rec.get("updated_at"),
+            }
+        )
+    if workers:
+        worker = dict(workers[0])
+        worker["running"] = True
+        worker["count"] = len(workers)
+    else:
+        legacy = _read_json(root / "worker-status.json") or {}
+        worker = {
+            "running": False,
+            "pid": None,
+            "state": "stopped",
+            "current_key": None,
+            "last_error": legacy.get("last_error"),
+            "updated_at": legacy.get("updated_at"),
+        }
+
+    jobs: dict[str, dict] = {}
+    incoming = root / "incoming"
+    if incoming.exists():
+        for mp in incoming.glob("*.json"):
+            m = _read_json(mp)
+            if not m:
+                continue
+            key = str(m.get("attachment_key") or mp.stem)
+            jobs[key] = {
+                "attachment_key": key,
+                "state": "queued",
+                "chunks_done": 0,
+                "chunks_total": len(
+                    _chunk_ranges(
+                        int(m.get("page_count") or 0),
+                        int((m.get("pipeline") or {}).get("chunk_pages") or 20),
+                    )
+                ),
+                "engine_version": m.get("engine_version"),
+                "source_size": m.get("source_size"),
+                "source_mtime_ns": m.get("source_mtime_ns"),
+                "page_count": m.get("page_count"),
+                "queued_at": m.get("queued_at"),
+                "updated_at": m.get("queued_at"),
+            }
+    jobs_root = root / "jobs"
+    if jobs_root.exists():
+        for jp in jobs_root.glob("*/status.json"):
+            st = _read_json(jp)
+            if not st:
+                continue
+            key = str(st.get("attachment_key") or jp.parent.name)
+            rec = jobs.get(key, {"attachment_key": key})
+            rec.update(st)
+            jobs[key] = rec
+    out_root = root / "out"
+    if out_root.exists():
+        for oj in out_root.glob("*.json"):
+            obj = _read_json(oj)
+            if not obj:
+                continue
+            key = str(obj.get("attachment_key") or oj.stem)
+            rec = jobs.get(key, {"attachment_key": key})
+            rec.update(obj)
+            rec.setdefault("state", "done")
+            jobs[key] = rec
+        for om in out_root.glob("*.md"):
+            key = om.stem
+            if key not in jobs:
+                jobs[key] = {"attachment_key": key, "state": "done", "chunks_done": 0, "chunks_total": 0}
+
+    counts = {"queued": 0, "running": 0, "done": 0, "error": 0}
+    for rec in jobs.values():
+        st = str(rec.get("state") or "queued")
+        if st not in counts:
+            st = "running" if st in ("in_progress", "starting") else "queued"
+            rec["state"] = st
+        counts[st] += 1
+    chunks_done = sum(int(j.get("chunks_done") or 0) for j in jobs.values())
+    chunks_total = sum(int(j.get("chunks_total") or 0) for j in jobs.values())
+    return {
+        "root": str(root),
+        "worker": worker,
+        "workers": workers,
+        "counts": counts,
+        "chunks": {"done": chunks_done, "total": chunks_total},
+        "jobs": [jobs[k] for k in sorted(jobs)],
+    }
+
+def cmd_status(args: argparse.Namespace) -> int:
+    print(json.dumps(_status_obj(Path(args.root)), ensure_ascii=False))
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    _ensure_layout(root)
+    wanted = max(1, int(getattr(args, "workers", 1) or 1))
+    priority = str(getattr(args, "priority", "below_normal") or "below_normal")
+    active = _active_workers(root)
+    if len(active) >= wanted:
+        print(
+            json.dumps(
+                {
+                    "started": 0,
+                    "running": len(active),
+                    "workers": [r.get("pid") for r in active],
+                }
+            )
+        )
+        return 0
+    to_start = wanted - len(active)
+    started: list[int] = []
+    log_path = root / "logs" / "worker.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(to_start):
+        log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "worker",
+            "--root",
+            str(root),
+            "--priority",
+            priority,
+        ]
+        kwargs = dict(
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+        )
+        if os.name == "nt":
+            base_flags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            breakaway = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+            try:
+                proc = subprocess.Popen(cmd, creationflags=base_flags | breakaway, **kwargs)
+            except OSError:
+                proc = subprocess.Popen(cmd, creationflags=base_flags, **kwargs)
+        else:
+            proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        log_fh.close()
+        started.append(proc.pid)
+    time.sleep(0.2)
+    active = _active_workers(root)
+    print(
+        json.dumps(
+            {
+                "started": len(started),
+                "running": len(active),
+                "workers": [r.get("pid") for r in active],
+                "pids": started,
+            }
+        )
+    )
+    return 0
+
+def _remove_key_files(root: Path, key: str, *, all_files: bool) -> list[str]:
+    if not _KEY_RE.fullmatch(key):
+        raise ValueError(f"invalid attachment key: {key!r}")
+    removed: list[str] = []
+    candidates = [
+        root / "out" / f"{key}.md",
+        root / "out" / f"{key}.json",
+        root / "out" / f"{key}.assets.zip",
+    ]
+    if all_files:
+        candidates.extend(
+            [
+                root / "incoming" / f"{key}.pdf",
+                root / "incoming" / f"{key}.json",
+            ]
+        )
+    for p in candidates:
+        try:
+            if p.exists():
+                p.unlink()
+                removed.append(str(p))
+        except OSError:
+            pass
+    job_dir = root / "jobs" / key
+    if job_dir.exists():
+        shutil.rmtree(job_dir, ignore_errors=True)
+        removed.append(str(job_dir))
+    return removed
+
+
+def cmd_ack(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    removed = _remove_key_files(root, str(args.key), all_files=False)
+    print(json.dumps({"key": args.key, "removed": removed}))
+    return 0
+
+
+def cmd_drop(args: argparse.Namespace) -> int:
+    root = Path(args.root)
+    removed = _remove_key_files(root, str(args.key), all_files=True)
+    print(json.dumps({"key": args.key, "removed": removed}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="shadowshelf remote controller")
+    sub = p.add_subparsers(dest="command", required=True)
+    w = sub.add_parser("worker")
+    w.add_argument("--root", required=True)
+    w.add_argument(
+        "--priority",
+        default="below_normal",
+        choices=["normal", "below_normal", "idle"],
+    )
+    w.set_defaults(func=cmd_worker)
+    st = sub.add_parser("start")
+    st.add_argument("--root", required=True)
+    st.add_argument("--workers", type=int, default=1)
+    st.add_argument(
+        "--priority",
+        default="below_normal",
+        choices=["normal", "below_normal", "idle"],
+    )
+    st.set_defaults(func=cmd_start)
+    ss = sub.add_parser("status")
+    ss.add_argument("--root", required=True)
+    ss.set_defaults(func=cmd_status)
+    a = sub.add_parser("ack")
+    a.add_argument("--root", required=True)
+    a.add_argument("--key", required=True)
+    a.set_defaults(func=cmd_ack)
+    d = sub.add_parser("drop")
+    d.add_argument("--root", required=True)
+    d.add_argument("--key", required=True)
+    d.set_defaults(func=cmd_drop)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

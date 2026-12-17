@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shadowshelf"
+version = "0.1.0"
+description = "Differential Docling-based Markdown mirror of local document libraries"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "PyYAML>=6",
+  "docling>=2.157,<3",
+  "pypdfium2>=4",
+]
+
+[project.scripts]
+shadowshelf = "shadowshelf:main"
+
+[tool.setuptools]
+py-modules = [
+  "shadowshelf",
+  "shadowshelf_docling_worker",
+  "shadowshelf_remote",
+]
