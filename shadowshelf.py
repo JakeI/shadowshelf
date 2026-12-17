@@ -1465,6 +1465,7 @@ class _WorkerProcess:
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         env["HF_DATASETS_OFFLINE"] = "1"
+        env.setdefault("USE_HUB_KERNELS", "NO")
         env["TMPDIR"] = str(tmp_dir)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)

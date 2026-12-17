@@ -705,6 +705,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+    # Avoid Transformers 5 hub-kernel downloads on CUDA (e.g.
+    # kernels-community/activation) in offline mode.
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
     pid = os.getpid()
     actual_priority = _apply_worker_priority(
         getattr(args, "priority", "below_normal")

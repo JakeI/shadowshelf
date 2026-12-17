@@ -84,18 +84,22 @@ remote:
 
 ## 4. Pre-cache the Docling models
 
-The worker forces offline Hugging Face loading, so download the three local
-model repos once into the project cache:
+The worker forces offline Hugging Face loading, so download the local model
+repos once into the project cache. Note that the table-structure model uses
+`docling-project/docling-models` at revision `v2.3.0`, not `main`; downloading
+only `main` causes `LocalEntryNotFoundError` in offline mode.
 
 ```powershell
 $root = 'C:\Users\dm5635\shadowshelf'
 $py = "$root\.venv\Scripts\python.exe"
 $env:HF_HOME = "$root\.cache\huggingface"
-& $py -c "from huggingface_hub import snapshot_download as d; [d(repo_id=r) for r in ('docling-project/docling-layout-heron','docling-project/docling-models','docling-project/CodeFormulaV2')]"
+& $py -c "from huggingface_hub import snapshot_download as d; d(repo_id='docling-project/docling-models', revision='v2.3.0'); [d(repo_id=r) for r in ('docling-project/docling-layout-heron','docling-project/CodeFormulaV2')]"
 ```
 
 The cache is at `C:\Users\dm5635\shadowshelf\.cache\huggingface` and is reused
-by the worker started from `shadowshelf push`.
+by the worker started from `shadowshelf push`. The worker sets
+`USE_HUB_KERNELS=NO` so Transformers does not attempt to download extra
+community GPU kernels (such as `kernels-community/activation`) in offline mode.
 
 ## 5. Verify from the Linux side
 

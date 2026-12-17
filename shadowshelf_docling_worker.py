@@ -469,6 +469,10 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+    # Transformers 5 opts into downloading optimized hub kernels (for example
+    # kernels-community/activation) on CUDA. Offline workers do not have those
+    # cached, so use built-in PyTorch implementations instead.
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
     # Reserve original stdout for the protocol and send everything else to stderr.
     protocol_fd = os.dup(1)
