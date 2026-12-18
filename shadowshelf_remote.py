@@ -791,6 +791,12 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 def _status_obj(root: Path) -> dict:
     active = _active_workers(root)
+    active_pids = {int(rec.get("pid") or 0) for rec in active}
+    active_current = {
+        str(rec.get("current_key")): int(rec.get("pid") or 0)
+        for rec in active
+        if rec.get("current_key")
+    }
     workers: list[dict] = []
     for rec in active:
         workers.append(
@@ -876,6 +882,22 @@ def _status_obj(root: Path) -> dict:
     counts = {"queued": 0, "running": 0, "done": 0, "error": 0}
     for rec in jobs.values():
         st = str(rec.get("state") or "queued")
+        if st == "running":
+            key = str(rec.get("attachment_key") or "")
+            try:
+                worker_pid = int(rec.get("worker_pid") or 0)
+            except (TypeError, ValueError):
+                worker_pid = 0
+            # A worker that died abruptly (crash/reboot) leaves its last job
+            # status at "running"; report it as queued if no live worker still
+            # owns it so status does not suggest conversion is progressing.
+            live_owner = worker_pid in active_pids or key in active_current
+            if not live_owner:
+                rec["stale"] = True
+                if rec.get("worker_pid") is not None:
+                    rec["stale_worker_pid"] = rec.get("worker_pid")
+                st = "queued"
+                rec["state"] = st
         if st not in counts:
             st = "running" if st in ("in_progress", "starting") else "queued"
             rec["state"] = st

@@ -9,7 +9,11 @@ that directory.
 The server has an Intel i7-10700 (16 logical CPUs), 32 GB RAM, an NVIDIA
 GeForce GTX 1660 Ti (6 GB VRAM) and driver 610.88. Do not run full-scale jobs
 through the existing Python interpreter from `C:\Users\xn2402\...`; create the
-dedicated venv below.
+dedicated venv below. The worker clamps CodeFormulaV2 to the configured
+`pipeline.formula_max_tokens` and skips unnecessary Tesseract OSD subprocesses
+for explicit OCR languages; see the remote tuning notes in `README.md` if the
+6 GB card is saturated (lower `formula_max_tokens`, `workers` or
+`batch_size`, or disable `formula` for formula-heavy books).
 
 The default Linux-side configuration (`~/conf/shadowshelf/shadowshelf.yml`,
 linked to `~/.config/shadowshelf/config.yml`) runs two concurrent detached workers

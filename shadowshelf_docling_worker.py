@@ -96,6 +96,81 @@ def clean_docling_markdown(text: str) -> str:
     return result
 
 
+_FORMULA_TOKEN_CAP: int | None = 512
+
+
+def _clamp_generation_tokens(value: int, cap: int | None) -> int:
+    """Clamp a model's requested generation length to our configured cap."""
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError):
+        tokens = 2048
+    if cap is None:
+        return max(1, tokens)
+    try:
+        limit = max(1, int(cap))
+    except (TypeError, ValueError):
+        return max(1, tokens)
+    return max(1, min(tokens, limit))
+
+
+def _apply_docling_runtime_patches(
+    *, formula_max_tokens: int | None, skip_osd: bool
+) -> None:
+    """Patch Docling runtime behaviour that wastes work or ignores our limits.
+
+    * CodeFormulaVlmModel hardcodes ``max_new_tokens=2048`` when building VLM
+      engine inputs, ignoring the configured model spec limit. Clamp it so
+      ``formula_max_tokens`` is actually honoured.
+    * The Tesseract CLI OCR model runs orientation/script detection (OSD) on
+      every OCR rectangle even when explicit languages (eng+deu) are configured
+      and the OSD result is not needed. Skip that extra subprocess per region.
+    """
+    global _FORMULA_TOKEN_CAP
+    _FORMULA_TOKEN_CAP = (
+        max(1, int(formula_max_tokens)) if formula_max_tokens is not None else None
+    )
+
+    try:
+        import docling.models.stages.code_formula.code_formula_vlm_model as cfm
+    except Exception:
+        cfm = None
+    if cfm is not None:
+        current = getattr(cfm, "VlmEngineInput", None)
+        if current is not None and not getattr(current, "_shadowshelf_clamped", False):
+            original = current
+
+            def _clamped_vlm_engine_input(*args, **kwargs):
+                if "max_new_tokens" in kwargs:
+                    kwargs["max_new_tokens"] = _clamp_generation_tokens(
+                        kwargs["max_new_tokens"], _FORMULA_TOKEN_CAP
+                    )
+                return original(*args, **kwargs)
+
+            _clamped_vlm_engine_input._shadowshelf_clamped = True  # type: ignore[attr-defined]
+            _clamped_vlm_engine_input._shadowshelf_original = original  # type: ignore[attr-defined]
+            cfm.VlmEngineInput = _clamped_vlm_engine_input
+
+    if not skip_osd:
+        return
+    try:
+        import pandas as pd
+        import docling.models.stages.ocr.tesseract_ocr_cli_model as tmod
+    except Exception:
+        return
+    model_cls = getattr(tmod, "TesseractOcrCliModel", None)
+    if model_cls is None or getattr(model_cls, "_shadowshelf_osd_skipped", False):
+        return
+
+    def _noop_perform_osd(self, ifilename: str):
+        return pd.DataFrame(
+            {"key": ["Orientation in degrees"], "value": ["0"]}
+        )
+
+    model_cls._perform_osd = _noop_perform_osd
+    model_cls._shadowshelf_osd_skipped = True
+
+
 def build_pipeline_options(
     *,
     threads: int = 4,
@@ -140,6 +215,12 @@ def build_pipeline_options(
         if tesseract_cmd:
             ocr_kwargs["tesseract_cmd"] = str(tesseract_cmd)
         opts.ocr_options = TesseractCliOcrOptions(**ocr_kwargs)
+    _apply_docling_runtime_patches(
+        formula_max_tokens=max(32, int(formula_max_tokens))
+        if do_formula
+        else None,
+        skip_osd=bool(do_ocr and langs),
+    )
     opts.do_table_structure = True
     opts.table_structure_options = TableStructureOptions(
         do_cell_matching=True,

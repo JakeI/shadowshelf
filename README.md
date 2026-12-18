@@ -187,6 +187,8 @@ matches are discarded instead of pulled. Use `--only KEY`, `--limit N`,
 Remote load is tuned in the configuration file:
 
 ```yaml
+pipeline:
+  formula_max_tokens: 512   # enforced cap for CodeFormulaV2 generation
 remote:
   host: filmcutter    # port comes from ~/.ssh/config
   workers: 2          # concurrent detached worker processes
@@ -200,6 +202,15 @@ chunks. They lower their own Windows process priority (`below_normal` by
 default; `idle` is even gentler) so the desktop, OS and SSH sessions preempt
 conversion load. Tune `workers`, `threads` and `batch_size` upward only for
 larger GPUs/machines; each worker loads its own Docling model set into VRAM.
+
+Runtime patches in the worker keep conversion throughput sane: CodeFormulaV2
+generation is capped by `pipeline.formula_max_tokens` (upstream Docling
+hardcodes 2048 tokens per formula unless clamped), and the Tesseract CLI OCR
+model skips unnecessary orientation/script-detection subprocesses when explicit
+languages (`eng+deu`) are configured. For very formula-heavy books on a small
+GPU, lowering `formula_max_tokens` (for example to 256) or setting
+`pipeline.formula: false` is the next biggest lever; lowering remote `workers`
+to 1 can also reduce VRAM contention if a 6 GB card is fully occupied.
 
 ## Commands
 

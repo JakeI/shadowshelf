@@ -2777,6 +2777,28 @@ def cmd_push(args: argparse.Namespace) -> int:
                     _log("WARN remote worker did not report running", quiet=args.quiet)
             except Exception as exc:
                 _log(f"WARN could not re-check remote worker: {exc}", quiet=args.quiet)
+        else:
+            remote_pending = any(
+                str(job.get("state")) in ("queued", "running")
+                for job in (status.get("jobs") or [])
+            )
+            if remote_pending:
+                # No new PDFs were uploaded, but queued/running work remains
+                # (for example after a server reboot killed detached workers).
+                try:
+                    started = _start_remote_worker(args)
+                    if not args.quiet and int(started.get("started") or 0) > 0:
+                        _log(
+                            f"restarted remote workers: started={started.get('started')} "
+                            f"running={started.get('running')}",
+                            quiet=args.quiet,
+                        )
+                except Exception as exc:
+                    summary["errors"] += 1
+                    _log(
+                        f"ERROR starting remote worker for queued work: {exc}",
+                        quiet=args.quiet,
+                    )
         try:
             state_con.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES('last_push',?)",

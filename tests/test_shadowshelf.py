@@ -266,6 +266,34 @@ class DoclingWorkerOptionsTests(unittest.TestCase):
         )
         self.assertFalse(opts_no_images.generate_picture_images)
 
+    def test_formula_token_cap_and_osd_skip_patches_are_applied(self):
+        dw = shadowshelf_docling_worker
+        self.assertEqual(dw._clamp_generation_tokens(2048, 256), 256)
+        self.assertEqual(dw._clamp_generation_tokens(64, 256), 64)
+        self.assertEqual(dw._clamp_generation_tokens(2048, None), 2048)
+        opts = dw.build_pipeline_options(
+            threads=1,
+            do_ocr=True,
+            ocr_lang="eng+deu",
+            do_formula=True,
+            formula_max_tokens=256,
+            device="cpu",
+        )
+        self.assertTrue(opts.do_ocr)
+        from docling.models.stages.code_formula import code_formula_vlm_model as cfm
+        from docling.models.stages.ocr import tesseract_ocr_cli_model as tmod
+        from PIL import Image
+
+        clamped = cfm.VlmEngineInput(
+            image=Image.new("RGB", (8, 8), (255, 255, 255)),
+            prompt="test",
+            max_new_tokens=2048,
+        )
+        self.assertEqual(clamped.max_new_tokens, 256)
+        df = tmod.TesseractOcrCliModel._perform_osd(object(), "does-not-exist.png")
+        orientation = tmod._parse_orientation(df)
+        self.assertEqual(orientation, 0)
+
 
 class ImageAssetTests(unittest.TestCase):
     def test_replace_placeholders_writes_png_links_and_metadata(self):
@@ -433,6 +461,130 @@ class ConfigAndRemoteTests(unittest.TestCase):
             self.assertEqual(len(st2["workers"]), 1)
             self.assertEqual(st2["worker"]["current_key"], "QUEUED1")
             self.assertFalse((wdir / "99999999.json").exists())
+
+    def test_remote_status_marks_stale_running_jobs_queued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            (root / "incoming" / "JOB1.json").write_text(
+                '{"attachment_key":"JOB1","page_count":25,"pipeline":{"chunk_pages":20}}',
+                encoding="utf-8",
+            )
+            (root / "jobs" / "JOB1").mkdir(parents=True)
+            (root / "jobs" / "JOB1" / "status.json").write_text(
+                '{"attachment_key":"JOB1","state":"running","chunks_done":1,'
+                '"chunks_total":2,"worker_pid":99999999}',
+                encoding="utf-8",
+            )
+            status = shadowshelf_remote._status_obj(root)
+            self.assertEqual(status["counts"]["queued"], 1)
+            self.assertEqual(status["counts"]["running"], 0)
+            job = [j for j in status["jobs"] if j["attachment_key"] == "JOB1"][0]
+            self.assertEqual(job["state"], "queued")
+            self.assertTrue(job.get("stale"))
+
+    def test_push_restarts_workers_when_queued_jobs_remain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "custom.yml"
+            cfg.write_text(
+                "paths:\n"
+                f"  root_dir: {root / 'mirror'}\n"
+                f"  data_dir: {root / 'mirror' / 'data'}\n"
+                f"  state_dir: {root / 'mirror' / 'state'}\n"
+                "remote:\n"
+                "  root: C:/tmp/shadowshelf\n",
+                encoding="utf-8",
+            )
+            args = shadowshelf.build_parser().parse_args(
+                ["push", "--config", str(cfg)]
+            )
+
+            class FakeCon:
+                def execute(self, *a, **k):
+                    return None
+
+                def commit(self):
+                    return None
+
+                def close(self):
+                    return None
+
+            fake_snapshot = mock.Mock()
+            status = {"jobs": [{"attachment_key": "PENDING1", "state": "queued"}]}
+            with mock.patch.object(
+                shadowshelf, "_snapshot_zotero_db", return_value=(None, fake_snapshot)
+            ), mock.patch.object(
+                shadowshelf, "_load_library", return_value=({}, [], [])
+            ), mock.patch.object(
+                shadowshelf, "_state_connect", return_value=FakeCon()
+            ), mock.patch.object(
+                shadowshelf, "_state_docs", return_value={}
+            ), mock.patch.object(
+                shadowshelf, "_remote_mkdirs"
+            ), mock.patch.object(
+                shadowshelf, "_upload_remote_scripts"
+            ), mock.patch.object(
+                shadowshelf, "_remote_json", return_value=status
+            ), mock.patch.object(
+                shadowshelf,
+                "_start_remote_worker",
+                return_value={"started": 2, "running": 2},
+            ) as start:
+                rc = shadowshelf.cmd_push(args)
+            self.assertEqual(rc, 0)
+            start.assert_called_once_with(args)
+
+    def test_push_does_not_start_workers_when_nothing_is_queued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "custom.yml"
+            cfg.write_text(
+                "paths:\n"
+                f"  root_dir: {root / 'mirror'}\n"
+                f"  data_dir: {root / 'mirror' / 'data'}\n"
+                f"  state_dir: {root / 'mirror' / 'state'}\n"
+                "remote:\n"
+                "  root: C:/tmp/shadowshelf\n",
+                encoding="utf-8",
+            )
+            args = shadowshelf.build_parser().parse_args(
+                ["push", "--config", str(cfg)]
+            )
+
+            class FakeCon:
+                def execute(self, *a, **k):
+                    return None
+
+                def commit(self):
+                    return None
+
+                def close(self):
+                    return None
+
+            fake_snapshot = mock.Mock()
+            with mock.patch.object(
+                shadowshelf, "_snapshot_zotero_db", return_value=(None, fake_snapshot)
+            ), mock.patch.object(
+                shadowshelf, "_load_library", return_value=({}, [], [])
+            ), mock.patch.object(
+                shadowshelf, "_state_connect", return_value=FakeCon()
+            ), mock.patch.object(
+                shadowshelf, "_state_docs", return_value={}
+            ), mock.patch.object(
+                shadowshelf, "_remote_mkdirs"
+            ), mock.patch.object(
+                shadowshelf, "_upload_remote_scripts"
+            ), mock.patch.object(
+                shadowshelf,
+                "_remote_json",
+                return_value={"jobs": [{"attachment_key": "DONE1", "state": "done"}]},
+            ), mock.patch.object(
+                shadowshelf, "_start_remote_worker"
+            ) as start:
+                rc = shadowshelf.cmd_push(args)
+            self.assertEqual(rc, 0)
+            start.assert_not_called()
 
     def test_process_job_collects_assets_and_cleans_incoming(self):
         with tempfile.TemporaryDirectory() as tmp:
