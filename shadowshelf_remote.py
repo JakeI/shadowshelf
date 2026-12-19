@@ -22,6 +22,7 @@ import ctypes
 import datetime as _dt
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -609,6 +610,75 @@ def _log(msg: str) -> None:
     print(f"[{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 
+def _history_path(root: Path) -> Path:
+    return root / "logs" / "history.jsonl"
+
+
+def _append_history(root: Path, event: str, **fields) -> None:
+    """Append a durable lifecycle/timing/failure record to logs/history.jsonl.
+
+    This file is intentionally append-only and is never removed by worker
+    cleanup, ack or drop; it survives job/output cleanup and server restarts.
+    """
+    record = {
+        "schema": "shadowshelf-history-v1",
+        "timestamp": _now_iso(),
+        "event": str(event),
+        **fields,
+    }
+    try:
+        path = _history_path(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        )
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception:
+        # Durable history must never break conversion.
+        pass
+
+
+def _read_history_records(root: Path) -> list[dict]:
+    path = _history_path(root)
+    records: list[dict] = []
+    if not path.exists():
+        return records
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("event"):
+                    records.append(obj)
+    except OSError:
+        return []
+    return records
+
+
+def _manifest_history_fields(manifest: dict) -> dict:
+    """Stable, non-path metadata that describes a conversion job."""
+    return {
+        "job": manifest.get("attachment_key"),
+        "citekey": manifest.get("citekey"),
+        "asset_name": manifest.get("asset_name"),
+        "source_name": manifest.get("source_name"),
+        "source_size": manifest.get("source_size"),
+        "source_mtime_ns": manifest.get("source_mtime_ns"),
+        "page_count": manifest.get("page_count"),
+        "engine_version": manifest.get("engine_version"),
+        "queued_at": manifest.get("queued_at"),
+        "pipeline": manifest.get("pipeline") or {},
+    }
+
+
 def _converter_config(manifest: dict) -> dict:
     p = manifest.get("pipeline") or {}
     return {
@@ -625,7 +695,9 @@ def _converter_config(manifest: dict) -> dict:
     }
 
 
-def _load_cached_converter(converters: dict, manifest: dict):
+def _load_cached_converter(
+    converters: dict, manifest: dict, *, root: Path | None = None
+):
     cfg = _converter_config(manifest)
     key = tuple(sorted(cfg.items()))
     conv = converters.get(key)
@@ -667,6 +739,16 @@ def _load_cached_converter(converters: dict, manifest: dict):
         _log(
             f"Docling converter loaded in {dw.format_duration(load_seconds)}{gpu_note}"
         )
+        if root is not None:
+            _append_history(
+                root,
+                "converter_loaded",
+                pid=os.getpid(),
+                load_seconds=round(load_seconds, 3),
+                formula_dtype=fdtype,
+                config=cfg,
+                gpu=gpu,
+            )
         converters[key] = conv
     return conv
 
@@ -709,12 +791,13 @@ def _process_job(
     measured_pages = 0
     pages_done = 0
     pages_total = 0
+    chunks_converted_run = 0
     try:
         if not key or not _KEY_RE.fullmatch(key):
             raise ValueError(f"invalid attachment key: {key!r}")
         if not incoming_pdf.exists():
             raise FileNotFoundError(f"incoming PDF missing: {incoming_pdf}")
-        converter = _load_cached_converter(converters, manifest)
+        converter = _load_cached_converter(converters, manifest, root=root)
         pipeline = manifest.get("pipeline") or {}
         asset_name = str(
             manifest.get("asset_name") or manifest.get("citekey") or key
@@ -798,6 +881,20 @@ def _process_job(
             eta_seconds=status.get("eta_seconds"),
             started_at=started_at,
             worker_pid=pid,
+        )
+        _append_history(
+            root,
+            "job_start",
+            pid=pid,
+            chunks_total=total,
+            chunks_done=done,
+            chunks_cached=done,
+            chunks_missing=len(missing),
+            pages_total=pages_total,
+            pages_done=pages_done,
+            resumed=bool(done),
+            started_at=started_at,
+            **_manifest_history_fields(manifest),
         )
         _log(
             f"job {key}: {done}/{total} chunks already cached, "
@@ -899,6 +996,7 @@ def _process_job(
                     )
             chunk_elapsed = float(perf.get("elapsed") or chunk_elapsed)
             done += 1
+            chunks_converted_run += 1
             pages_done = min(pages_total, pages_done + chunk_page_count)
             measured_seconds += chunk_elapsed
             measured_pages += chunk_page_count
@@ -1014,28 +1112,46 @@ def _process_job(
             "pages_per_min": overall_rate,
             "last_chunk": (status or {}).get("last_chunk"),
         }
-        _atomic_write_json(
-            out_json,
-            {
-                "attachment_key": key,
-                "state": "done",
-                "engine_version": manifest.get("engine_version"),
-                "source_size": manifest.get("source_size"),
-                "source_mtime_ns": manifest.get("source_mtime_ns"),
-                "page_count": manifest.get("page_count"),
-                "chunks_done": total,
-                "chunks_total": total,
-                "pages_done": pages_total,
-                "pages_total": pages_total,
-                "duration": duration,
-                "chars": len(body),
-                "figures": len(asset_files),
-                "assets_zip": out_zip.name,
-                "assets_count": len(asset_files),
-                "perf": out_perf,
-                "completed_at": _now_iso(),
-                "updated_at": _now_iso(),
-            },
+        out_obj = {
+            "attachment_key": key,
+            "state": "done",
+            "engine_version": manifest.get("engine_version"),
+            "source_size": manifest.get("source_size"),
+            "source_mtime_ns": manifest.get("source_mtime_ns"),
+            "page_count": manifest.get("page_count"),
+            "chunks_done": total,
+            "chunks_total": total,
+            "pages_done": pages_total,
+            "pages_total": pages_total,
+            "duration": duration,
+            "chars": len(body),
+            "figures": len(asset_files),
+            "assets_zip": out_zip.name,
+            "assets_count": len(asset_files),
+            "perf": out_perf,
+            "completed_at": _now_iso(),
+            "updated_at": _now_iso(),
+        }
+        _atomic_write_json(out_json, out_obj)
+        _append_history(
+            root,
+            "job_done",
+            pid=pid,
+            chunks_done=total,
+            chunks_total=total,
+            chunks_converted_this_run=chunks_converted_run,
+            pages_done=pages_total,
+            pages_total=pages_total,
+            duration_seconds=round(duration, 3),
+            chars=len(body),
+            figures=len(asset_files),
+            assets_count=len(asset_files),
+            assets_zip=out_zip.name,
+            measured_seconds=out_perf["measured_seconds"],
+            measured_pages=out_perf["measured_pages"],
+            pages_per_min=out_perf["pages_per_min"],
+            completed_at=out_obj["completed_at"],
+            **_manifest_history_fields(manifest),
         )
         # Free server-side temporary artefacts; out/ remains until local pull.
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -1071,7 +1187,29 @@ def _process_job(
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=12)}"
         duration = time.monotonic() - started
+        failed_chunk = status.get("current_chunk") if status is not None else None
+        manifest_pages = int(manifest.get("page_count") or 0)
+        manifest_chunk_pages = int(
+            (manifest.get("pipeline") or {}).get("chunk_pages") or 20
+        )
+        manifest_chunks = len(_chunk_ranges(manifest_pages, manifest_chunk_pages))
         _log(f"job {key}: ERROR {err}")
+        _append_history(
+            root,
+            "job_error",
+            pid=pid,
+            error=err,
+            error_type=type(exc).__name__,
+            duration_seconds=round(duration, 3),
+            chunks_done=int((status or {}).get("chunks_done") or 0),
+            chunks_total=int((status or {}).get("chunks_total") or manifest_chunks),
+            chunks_converted_this_run=chunks_converted_run,
+            pages_done=int((status or {}).get("pages_done") or 0),
+            pages_total=int((status or {}).get("pages_total") or manifest_pages),
+            current_chunk=failed_chunk,
+            last_chunk=(status or {}).get("last_chunk"),
+            **_manifest_history_fields(manifest),
+        )
         try:
             if status is not None:
                 status.update(
@@ -1206,6 +1344,15 @@ def cmd_worker(args: argparse.Namespace) -> int:
         chunks_done=0,
         chunks_total=0,
     )
+    worker_started = time.monotonic()
+    _append_history(
+        root,
+        "worker_start",
+        pid=pid,
+        priority=actual_priority,
+        remote_root=str(root),
+        hostname=platform.node(),
+    )
     _log(
         f"worker started pid={pid} priority={actual_priority} root={root}"
     )
@@ -1280,6 +1427,14 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 path.unlink()
         except Exception:
             pass
+        _append_history(
+            root,
+            "worker_stop",
+            pid=pid,
+            priority=actual_priority,
+            uptime_seconds=round(time.monotonic() - worker_started, 3),
+            reason="normal",
+        )
         _log(f"worker stopped pid={pid}")
 
 def _status_obj(

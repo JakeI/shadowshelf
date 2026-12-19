@@ -904,6 +904,166 @@ class ConfigAndRemoteTests(unittest.TestCase):
                 root, include_performance=True
             )
             self.assertEqual(perf_status["performance"]["total_records"], 1)
+            history = shadowshelf_remote._read_history_records(root)
+            self.assertEqual(
+                [r["event"] for r in history], ["job_start", "job_done"]
+            )
+            self.assertEqual(history[0]["job"], "JOB1")
+            self.assertEqual(history[0]["page_count"], 1)
+            self.assertEqual(history[0]["pipeline"]["chunk_pages"], 20)
+            self.assertEqual(
+                history[1]["duration_seconds"], round(out_obj["duration"], 3)
+            )
+            self.assertEqual(history[1]["chars"], out_obj["chars"])
+            # ack/drop cleanup must never remove durable logs.
+            shadowshelf_remote._remove_key_files(root, "JOB1", all_files=True)
+            self.assertTrue((root / "logs" / "history.jsonl").exists())
+            self.assertTrue((root / "logs" / "performance.jsonl").exists())
+
+    def test_process_job_records_failure_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            (root / "incoming" / "JOBERR.pdf").write_bytes(b"%PDF")
+            manifest = {
+                "attachment_key": "JOBERR",
+                "citekey": "broken20",
+                "asset_name": "broken20",
+                "source_name": "broken.pdf",
+                "page_count": 40,
+                "source_size": 4,
+                "source_mtime_ns": 10,
+                "engine_version": "eng",
+                "pipeline": {"chunk_pages": 20, "ocr": True, "formula": True},
+            }
+            (root / "incoming" / "JOBERR.json").write_text(
+                __import__("json").dumps(manifest), encoding="utf-8"
+            )
+            with mock.patch.object(
+                shadowshelf_remote,
+                "_load_cached_converter",
+                side_effect=RuntimeError("model boom"),
+            ):
+                shadowshelf_remote._process_job(
+                    root, "JOBERR", manifest, {}, priority="below_normal"
+                )
+            records = shadowshelf_remote._read_history_records(root)
+            errors = [r for r in records if r.get("event") == "job_error"]
+            self.assertEqual(len(errors), 1)
+            rec = errors[0]
+            self.assertEqual(rec["job"], "JOBERR")
+            self.assertEqual(rec["citekey"], "broken20")
+            self.assertEqual(rec["error_type"], "RuntimeError")
+            self.assertIn("model boom", rec["error"])
+            self.assertEqual(rec["chunks_total"], 2)
+            self.assertEqual(rec["pipeline"]["chunk_pages"], 20)
+            self.assertFalse((root / "incoming" / "JOBERR.pdf").exists())
+
+    def test_durable_local_history_and_remote_log_archive(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            shadowshelf._append_local_history(
+                state_dir, "update_start", engine_version="e1"
+            )
+            shadowshelf._append_local_history(
+                state_dir,
+                "document_error",
+                attachment_key="ATT1",
+                error="boom",
+            )
+            local_records = [
+                _json.loads(line)
+                for line in (state_dir / "history.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [r["event"] for r in local_records],
+                ["update_start", "document_error"],
+            )
+            self.assertEqual(local_records[1]["attachment_key"], "ATT1")
+
+            args = argparse.Namespace(
+                remote_host="filmcutter", remote_root="C:/tmp/shadowshelf"
+            )
+
+            archive = state_dir / "remote-logs"
+            archive.mkdir(parents=True)
+            (archive / "history.jsonl").write_text(
+                '{"event":"old_local"}\n', encoding="utf-8"
+            )
+
+            def fake_scp(_args, sources, target, timeout=0):
+                name = sources[0].rsplit("/", 1)[-1]
+                if name == "history.jsonl":
+                    payload = (
+                        '{"event":"old_local"}\n'
+                        '{"event":"remote_new"}\n'
+                    )
+                elif name == "performance.jsonl":
+                    payload = '{"job":"R1"}\n'
+                else:
+                    payload = f"content:{name}"
+                Path(target).write_text(payload, encoding="utf-8")
+
+            with mock.patch.object(
+                shadowshelf, "_run_scp", side_effect=fake_scp
+            ):
+                synced = shadowshelf._archive_remote_logs(args, state_dir)
+            self.assertEqual(
+                synced, ["worker.log", "performance.jsonl", "history.jsonl"]
+            )
+            self.assertEqual(
+                (archive / "history.jsonl").read_text(encoding="utf-8"),
+                '{"event":"old_local"}\n{"event":"remote_new"}\n',
+            )
+            self.assertEqual(
+                (archive / "performance.jsonl").read_text(encoding="utf-8"),
+                '{"job":"R1"}\n',
+            )
+            # If a remote log disappears later, the local permanent archive
+            # must remain intact.
+            def missing_history(_args, sources, target, timeout=0):
+                name = sources[0].rsplit("/", 1)[-1]
+                if name == "history.jsonl":
+                    raise RuntimeError("remote log gone")
+                Path(target).write_text(f"content:{name}", encoding="utf-8")
+
+            with mock.patch.object(
+                shadowshelf, "_run_scp", side_effect=missing_history
+            ):
+                synced2 = shadowshelf._archive_remote_logs(args, state_dir)
+            self.assertEqual(synced2, ["worker.log", "performance.jsonl"])
+            self.assertEqual(
+                (archive / "history.jsonl").read_text(encoding="utf-8"),
+                '{"event":"old_local"}\n{"event":"remote_new"}\n',
+            )
+            # Duplicate log lines inside one file are preserved; only the
+            # already-cached prefix is not appended twice.
+            target = archive / "dupes.log"
+            incoming = archive / "dupes.tmp"
+            target.write_text("same\nsame\nold\n", encoding="utf-8")
+            incoming.write_text("same\nsame\nold\nsame\nnew\n", encoding="utf-8")
+            shadowshelf._merge_log_into_archive(target, incoming)
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                "same\nsame\nold\nsame\nnew\n",
+            )
+            # History fields must not collide with the positional root arg.
+            remote_root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(remote_root)
+            shadowshelf_remote._append_history(
+                remote_root,
+                "worker_start",
+                pid=1,
+                priority="normal",
+                remote_root=str(remote_root),
+                hostname="host",
+            )
+            remote_history = shadowshelf_remote._read_history_records(remote_root)
+            self.assertEqual(remote_history[0]["remote_root"], str(remote_root))
 
     def test_status_cli_json_simple_remote_and_human_modes(self):
         import contextlib

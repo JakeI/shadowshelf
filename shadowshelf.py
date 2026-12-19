@@ -369,6 +369,32 @@ def _log(msg: str, *, quiet: bool = False) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
+def _append_local_history(state_dir: Path, event: str, **fields) -> None:
+    """Append durable local conversion history to state_dir/history.jsonl.
+
+    This is never rotated or removed by cleanup/ack/update and captures local
+    timings/failures for future reference.
+    """
+    record = {
+        "schema": "shadowshelf-history-v1",
+        "timestamp": _now_iso(),
+        "event": str(event),
+        **fields,
+    }
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path = state_dir / "history.jsonl"
+        line = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        )
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # State database
 
@@ -1785,6 +1811,21 @@ def cmd_update(args: argparse.Namespace) -> int:
         "chunks_converted": 0,
         "chunks_cached": 0,
     }
+    _append_local_history(
+        state_dir,
+        "update_start",
+        engine_version=engine_version,
+        zotero_dir=str(zotero_dir),
+        output_dir=str(output_dir),
+        jobs=int(args.jobs),
+        threads=int(args.threads),
+        chunk_pages=int(args.chunk_pages),
+        ocr=not bool(args.no_ocr),
+        ocr_lang=args.ocr_lang,
+        formula=not bool(args.no_formula),
+        force=bool(args.force),
+        started_at=started_at,
+    )
     try:
         if not args.quiet:
             _log(f"snapshot Zotero DB from {zotero_dir}")
@@ -1997,6 +2038,15 @@ def cmd_update(args: argparse.Namespace) -> int:
                 summary["metadata_updated"] += 1
             except Exception as exc:
                 summary["errors"] += 1
+                _append_local_history(
+                    state_dir,
+                    "metadata_error",
+                    attachment_key=att_key,
+                    citekey=att["record"]["citekey"],
+                    output_rel=att["output_rel"],
+                    error=f"{type(exc).__name__}: {exc}",
+                    engine_version=engine_version,
+                )
                 _log(
                     f"ERROR composing {att_key}: {type(exc).__name__}: {exc}",
                     quiet=args.quiet,
@@ -2121,6 +2171,23 @@ def cmd_update(args: argparse.Namespace) -> int:
             except Exception:
                 pass
             first_line = err.splitlines()[0] if err else "unknown error"
+            _append_local_history(
+                state_dir,
+                "document_error",
+                attachment_key=key,
+                citekey=att["record"]["citekey"],
+                output_rel=att["output_rel"],
+                source_path=rt.get("source_path"),
+                source_size=rt.get("source_size"),
+                source_mtime_ns=rt.get("source_mtime_ns"),
+                page_count=rt.get("page_count"),
+                chunks_done=rt.get("chunks_done"),
+                chunks_total=rt.get("chunks_total"),
+                duration_seconds=round(float(rt.get("duration") or 0), 3),
+                error=err,
+                engine_version=engine_version,
+                ocr=ocr_label,
+            )
             _log(f"ERROR {att['record']['citekey']} ({key}): {first_line}", quiet=args.quiet)
 
         def finalize_doc(rt: dict) -> None:
@@ -2161,6 +2228,22 @@ def cmd_update(args: argparse.Namespace) -> int:
             rt["finalized"] = True
             shutil.rmtree(rt["chunk_dir"], ignore_errors=True)
             summary["extracted"] += 1
+            _append_local_history(
+                state_dir,
+                "document_done",
+                attachment_key=key,
+                citekey=att["record"]["citekey"],
+                output_rel=att["output_rel"],
+                source_path=rt["source_path"],
+                source_size=rt["source_size"],
+                source_mtime_ns=rt["source_mtime_ns"],
+                page_count=rt["page_count"],
+                chunks_total=rt["chunks_total"],
+                duration_seconds=round(float(rt["duration"]), 3),
+                chars=len(text),
+                engine_version=engine_version,
+                ocr=ocr_label,
+            )
             if args.verbose:
                 _log(
                     f"[{summary['extracted']}/{len(extraction_plans)}] ok "
@@ -2210,6 +2293,21 @@ def cmd_update(args: argparse.Namespace) -> int:
                             }
                     if result.get("ok"):
                         summary["chunks_converted"] += 1
+                        _append_local_history(
+                            state_dir,
+                            "chunk_done",
+                            attachment_key=key,
+                            chunk_index=task.get("chunk_index"),
+                            first=task.get("first"),
+                            last=task.get("last"),
+                            elapsed_seconds=round(
+                                float(result.get("elapsed") or 0), 3
+                            ),
+                            chars=result.get("chars"),
+                            figures=result.get("figures"),
+                            perf=result.get("perf"),
+                            engine_version=engine_version,
+                        )
                         if key in doc_errors:
                             if not args.verbose and not args.quiet and (
                                 tasks_done == total_tasks
@@ -2247,6 +2345,19 @@ def cmd_update(args: argparse.Namespace) -> int:
                                 )
                     else:
                         err = result.get("error") or "unknown docling error"
+                        _append_local_history(
+                            state_dir,
+                            "chunk_error",
+                            attachment_key=key,
+                            chunk_index=task.get("chunk_index"),
+                            first=task.get("first"),
+                            last=task.get("last"),
+                            elapsed_seconds=round(
+                                float(result.get("elapsed") or 0), 3
+                            ),
+                            error=err,
+                            engine_version=engine_version,
+                        )
                         mark_doc_error(rt, err)
                     if not args.verbose and not args.quiet and (
                         tasks_done == total_tasks
@@ -2347,6 +2458,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (key, value)
             )
         state_con.commit()
+        _append_local_history(state_dir, "update_done", summary=summary)
         leftover_err = state_con.execute(
             "SELECT attachment_key, error FROM docs WHERE status='error' ORDER BY attachment_key"
         ).fetchall()
@@ -2367,6 +2479,12 @@ def cmd_update(args: argparse.Namespace) -> int:
             )
         return 0
     except Exception as exc:
+        _append_local_history(
+            state_dir,
+            "update_error",
+            error=f"{type(exc).__name__}: {exc}",
+            summary=summary,
+        )
         _log(f"FATAL: {type(exc).__name__}: {exc}", quiet=args.quiet)
         return 1
     finally:
@@ -2537,6 +2655,75 @@ def _run_scp(
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         msg = detail[-1] if detail else f"scp exit {proc.returncode}"
         raise RuntimeError(msg)
+
+
+def _merge_log_into_archive(target: Path, incoming: Path) -> None:
+    """Merge a fetched append-only remote log into the permanent local archive.
+
+    Uses the overlap between the cached prefix and the remote file so duplicate
+    log lines inside a file are preserved, while existing local history also
+    survives remote truncation/rotation/deletion.
+    """
+    def read_lines(path: Path) -> list[str]:
+        if not path.exists():
+            return []
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                return [line.rstrip("\r\n") for line in fh]
+        except OSError:
+            return []
+
+    local_lines = read_lines(target)
+    incoming_lines = read_lines(incoming)
+    if not incoming_lines:
+        return
+    overlap = 0
+    max_overlap = min(len(local_lines), len(incoming_lines))
+    for k in range(max_overlap, 0, -1):
+        if local_lines[-k:] == incoming_lines[:k]:
+            overlap = k
+            break
+    merged = local_lines + incoming_lines[overlap:]
+    tmp_out = target.with_name(f".{target.name}.merge-{os.getpid()}-{time.time_ns()}")
+    try:
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
+            for line in merged:
+                fh.write(line + "\n")
+        os.replace(tmp_out, target)
+    finally:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except OSError:
+            pass
+
+def _archive_remote_logs(args: argparse.Namespace, state_dir: Path) -> list[str]:
+    """Fetch cumulative remote logs into local state_dir/remote-logs/.
+
+    Remote logs are append-only; merging into the local archive on each pull
+    keeps a permanent local copy. Missing remote files (for example
+    history.jsonl before the first event) are skipped without touching an
+    existing local archive.
+    """
+    archive_dir = state_dir / "remote-logs"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    synced: list[str] = []
+    for name in ("worker.log", "performance.jsonl", "history.jsonl"):
+        remote = f"{args.remote_host}:{_remote_join(args.remote_root, 'logs', name)}"
+        target = archive_dir / name
+        tmp = archive_dir / f".{name}.tmp-{os.getpid()}-{time.time_ns()}"
+        try:
+            _run_scp(args, [remote], str(tmp), timeout=180.0)
+            _merge_log_into_archive(target, tmp)
+            synced.append(name)
+        except Exception:
+            pass
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return synced
 
 
 def _upload_remote_scripts(args: argparse.Namespace) -> None:
@@ -3086,6 +3273,16 @@ def cmd_pull(args: argparse.Namespace) -> int:
                 summary["errors"] += 1
                 _log(f"ERROR pull {key}: {type(exc).__name__}: {exc}", quiet=args.quiet)
         shutil.rmtree(fetch_dir, ignore_errors=True)
+        try:
+            synced_logs = _archive_remote_logs(args, state_dir)
+            if args.verbose and synced_logs:
+                _log(
+                    f"archived remote logs: {', '.join(synced_logs)}",
+                    quiet=args.quiet,
+                )
+        except Exception as exc:
+            if args.verbose:
+                _log(f"WARN could not archive remote logs: {exc}", quiet=args.quiet)
         _cleanup_orphan_assets(asset_root, desired_asset_names)
         _refresh_generated_outputs(args, output_dir, records, attachments, state_con)
         try:

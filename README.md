@@ -219,6 +219,21 @@ with stage totals, CodeFormulaV2 element/token throughput and VRAM usage; those
 timings also feed the ETA estimate and are appended to
 `logs/performance.jsonl` on the remote server.
 
+Conversion history is kept permanently for diagnosing failures and planning
+larger libraries:
+
+- Local runs append lifecycle, per-chunk timings and errors to
+  `<state_dir>/history.jsonl` (`update_start`, `chunk_done`, `document_done`,
+  `document_error`, `update_done`, ...).
+- Remote workers append durable lifecycle records to `logs/history.jsonl`
+  (`worker_start`, `converter_loaded`, `job_start`, `job_done`, `job_error`, ...),
+  alongside `logs/performance.jsonl` and the append-only `logs/worker.log`.
+- Remote logs are never deleted by `ack`, `drop` or chunk cleanup. Each
+  `shadowshelf pull` merges them into `<state_dir>/remote-logs/` locally, so the
+  history survives remote cleanup, worker restarts and server loss. The files
+  are JSONL (one JSON object per line) and can be inspected with `jq`, `rg` or
+  `shadowshelf status --remote --performance`.
+
 Metadata-only changes (frontmatter fields, citekey/output rename) recompose from
 an existing generated Markdown body instead of rerunning Docling or re-uploading
 the PDF; conversion runs again only when the source PDF, pipeline fingerprint,
