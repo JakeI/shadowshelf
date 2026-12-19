@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -97,6 +98,197 @@ def clean_docling_markdown(text: str) -> str:
 
 
 _FORMULA_TOKEN_CAP: int | None = 512
+_ACTIVE_CHUNK_STATS: dict | None = None
+_STATS_LOCK = threading.Lock()
+
+
+def _new_chunk_stats() -> dict:
+    return {
+        "formula_elements": 0,
+        "code_elements": 0,
+        "formula_batches": 0,
+        "vlm_batches": 0,
+        "vlm_elements": 0,
+        "vlm_seconds": 0.0,
+        "vlm_tokens": 0,
+        "vlm_errors": 0,
+        "vlm_stop_reasons": {},
+        "code_formula_seconds": 0.0,
+    }
+
+
+def format_duration(seconds: float | int | None) -> str:
+    """Compact human duration for worker logs and status output."""
+    try:
+        s = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "?"
+    if s < 10:
+        return f"{s:.1f}s"
+    if s < 60:
+        return f"{s:.0f}s"
+    if s < 3600:
+        return f"{int(s // 60)}m {int(s % 60):02d}s"
+    if s < 86400:
+        return f"{int(s // 3600)}h {int((s % 3600) // 60):02d}m"
+    return f"{int(s // 86400)}d {int((s % 86400) // 3600):02d}h"
+
+
+def _collect_stage_timings(res) -> dict:
+    timings = getattr(res, "timings", None) or {}
+    stages: dict[str, dict] = {}
+    try:
+        items = timings.items()
+    except Exception:
+        return stages
+    for key, item in items:
+        try:
+            times = [float(x) for x in (getattr(item, "times", None) or [])]
+        except Exception:
+            times = []
+        total = sum(times)
+        scope = getattr(item, "scope", None)
+        scope_s = getattr(scope, "value", None) or (str(scope) if scope is not None else None)
+        stages[str(key)] = {
+            "scope": scope_s,
+            "count": int(getattr(item, "count", len(times)) or len(times)),
+            "total_s": round(total, 4),
+            "avg_s": round(total / len(times), 4) if times else 0.0,
+            "max_s": round(max(times), 4) if times else 0.0,
+        }
+    return stages
+
+
+def _collect_gpu_stats() -> dict | None:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        dev = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(dev)
+        mb = 1024.0 * 1024.0
+        return {
+            "device": str(getattr(props, "name", "") or ""),
+            "total_mb": round(float(props.total_memory) / mb, 1),
+            "allocated_mb": round(float(torch.cuda.memory_allocated(dev)) / mb, 1),
+            "reserved_mb": round(float(torch.cuda.memory_reserved(dev)) / mb, 1),
+            "peak_allocated_mb": round(float(torch.cuda.max_memory_allocated(dev)) / mb, 1),
+            "peak_reserved_mb": round(float(torch.cuda.max_memory_reserved(dev)) / mb, 1),
+        }
+    except Exception:
+        return None
+
+
+def _reset_gpu_peak() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def _process_memory_stats() -> dict | None:
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            ):
+                mb = 1024.0 * 1024.0
+                return {
+                    "working_set_mb": round(float(counters.WorkingSetSize) / mb, 1),
+                    "private_mb": round(float(counters.PagefileUsage) / mb, 1),
+                }
+        except Exception:
+            return None
+    return None
+
+
+def format_chunk_perf(perf: dict | None) -> str:
+    """One-line performance summary for logs/status."""
+    if not perf:
+        return ""
+    parts: list[str] = []
+    pages = int(perf.get("pages") or 0)
+    elapsed = float(perf.get("elapsed") or 0)
+    if elapsed > 0:
+        rate = (pages / (elapsed / 60.0)) if pages else 0.0
+        parts.append(f"{pages}p in {format_duration(elapsed)} ({rate:.2f} p/min)")
+    stages = perf.get("stages") or {}
+    stage_items = sorted(
+        (
+            (str(k), float((v or {}).get("total_s") or 0))
+            for k, v in stages.items()
+            if isinstance(v, dict) and float(v.get("total_s") or 0) > 0
+        ),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    if stage_items:
+        parts.append(
+            "stages "
+            + " ".join(f"{k}={format_duration(v)}" for k, v in stage_items[:6])
+        )
+    formula = perf.get("formula") or {}
+    formula_n = int(formula.get("formula_elements") or 0)
+    code_n = int(formula.get("code_elements") or 0)
+    elems = formula_n + code_n
+    if elems or formula.get("vlm_batches"):
+        seg = f"formula {elems} elem"
+        if code_n:
+            seg += f" (code {code_n})"
+        tokens = int(formula.get("vlm_tokens") or 0)
+        vsec = float(formula.get("vlm_seconds") or 0)
+        if tokens:
+            seg += f" {tokens} tok"
+        if vsec > 0:
+            seg += f" {format_duration(vsec)}"
+            if tokens:
+                seg += f" {tokens / vsec:.1f} tok/s"
+        errors = int(formula.get("vlm_errors") or 0)
+        if errors:
+            seg += f" err={errors}"
+        stops = formula.get("vlm_stop_reasons") or {}
+        if stops:
+            seg += " stops=" + ",".join(f"{k}:{v}" for k, v in sorted(stops.items()))
+        parts.append(seg)
+    gpu = perf.get("gpu") or {}
+    if gpu:
+        try:
+            parts.append(
+                "vram "
+                f"reserved={float(gpu.get('reserved_mb') or 0) / 1024:.2f}GB "
+                f"peak={float(gpu.get('peak_reserved_mb') or 0) / 1024:.2f}"
+                f"/{float(gpu.get('total_mb') or 0) / 1024:.2f}GB"
+            )
+        except (TypeError, ValueError):
+            pass
+    mem = perf.get("memory") or {}
+    if mem.get("working_set_mb"):
+        parts.append(f"rss={float(mem['working_set_mb']) / 1024:.1f}GB")
+    return " | ".join(parts)
 
 
 def _clamp_generation_tokens(value: int, cap: int | None) -> int:
@@ -115,7 +307,10 @@ def _clamp_generation_tokens(value: int, cap: int | None) -> int:
 
 
 def _apply_docling_runtime_patches(
-    *, formula_max_tokens: int | None, skip_osd: bool
+    *,
+    formula_max_tokens: int | None,
+    skip_osd: bool,
+    formula_batch_size: int | None = None,
 ) -> None:
     """Patch Docling runtime behaviour that wastes work or ignores our limits.
 
@@ -151,6 +346,94 @@ def _apply_docling_runtime_patches(
             _clamped_vlm_engine_input._shadowshelf_original = original  # type: ignore[attr-defined]
             cfm.VlmEngineInput = _clamped_vlm_engine_input
 
+        model_cls = getattr(cfm, "CodeFormulaVlmModel", None)
+        if model_cls is not None and formula_batch_size is not None:
+            model_cls.elements_batch_size = max(1, int(formula_batch_size))
+        if model_cls is not None and not getattr(
+            model_cls, "_shadowshelf_instrumented", False
+        ):
+            original_call = model_cls.__call__
+
+            def _instrumented_call(self, doc, element_batch):
+                batch = list(element_batch)
+                stats = _ACTIVE_CHUNK_STATS
+                if stats is not None:
+                    formula_n = 0
+                    code_n = 0
+                    for element in batch:
+                        item = getattr(element, "item", element)
+                        label = str(getattr(item, "label", "") or "").lower()
+                        if "formula" in label:
+                            formula_n += 1
+                        elif "code" in label:
+                            code_n += 1
+                    with _STATS_LOCK:
+                        stats["formula_elements"] += formula_n
+                        stats["code_elements"] += code_n
+                        stats["formula_batches"] += 1
+                    engine = getattr(self, "engine", None)
+                    if engine is not None and not getattr(
+                        engine, "_shadowshelf_instrumented", False
+                    ):
+                        original_predict = engine.predict_batch
+
+                        def _instrumented_predict_batch(input_batch):
+                            active = _ACTIVE_CHUNK_STATS
+                            if active is None:
+                                return original_predict(input_batch)
+                            t_vlm = time.monotonic()
+                            with _STATS_LOCK:
+                                active["vlm_batches"] += 1
+                                active["vlm_elements"] += len(input_batch)
+                            try:
+                                outputs = original_predict(input_batch)
+                            except Exception:
+                                with _STATS_LOCK:
+                                    active["vlm_errors"] += 1
+                                raise
+                            vlm_seconds = time.monotonic() - t_vlm
+                            tokens = 0
+                            stops: dict[str, int] = {}
+                            errors = 0
+                            for out in outputs or []:
+                                meta = getattr(out, "metadata", None) or {}
+                                try:
+                                    tokens += int(meta.get("num_tokens") or 0)
+                                except (TypeError, ValueError):
+                                    pass
+                                stop = str(getattr(out, "stop_reason", "") or "")
+                                if stop:
+                                    stops[stop] = stops.get(stop, 0) + 1
+                                if meta.get("error"):
+                                    errors += 1
+                            with _STATS_LOCK:
+                                active["vlm_seconds"] += vlm_seconds
+                                active["vlm_tokens"] += tokens
+                                active["vlm_errors"] += errors
+                                for key, value in stops.items():
+                                    active["vlm_stop_reasons"][key] = (
+                                        active["vlm_stop_reasons"].get(key, 0) + value
+                                    )
+                            return outputs
+
+                        try:
+                            engine.predict_batch = _instrumented_predict_batch
+                            engine._shadowshelf_instrumented = True
+                        except Exception:
+                            pass
+                t_call = time.monotonic()
+                try:
+                    outputs = list(original_call(self, doc, batch))
+                finally:
+                    if stats is not None:
+                        with _STATS_LOCK:
+                            stats["code_formula_seconds"] += time.monotonic() - t_call
+                return iter(outputs)
+
+            _instrumented_call._shadowshelf_original = original_call  # type: ignore[attr-defined]
+            model_cls.__call__ = _instrumented_call
+            model_cls._shadowshelf_instrumented = True
+
     if not skip_osd:
         return
     try:
@@ -171,6 +454,38 @@ def _apply_docling_runtime_patches(
     model_cls._shadowshelf_osd_skipped = True
 
 
+def _cuda_compute_capability() -> tuple[int, int] | None:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        major, minor = torch.cuda.get_device_capability(0)
+        return int(major), int(minor)
+    except Exception:
+        return None
+
+
+def formula_dtype_for_device(
+    device: str | None, explicit: str | None = None
+) -> str | None:
+    """Pick a VLM dtype that matches the GPU generation.
+
+    CodeFormulaV2 asks for bfloat16, but pre-Ampere GPUs (Turing/GTX 16xx/RTX
+    20xx) lack native bfloat16 compute and run it much slower. float16 is the
+    native 16-bit format there and gives the same model weights/output quality
+    while avoiding that slowdown. Newer GPUs keep the model's bfloat16 default.
+    """
+    if explicit:
+        return str(explicit)
+    dev = str(device or "").lower()
+    if dev in ("cuda", "auto") or dev.startswith("cuda:"):
+        cap = _cuda_compute_capability()
+        if cap is not None and cap[0] < 8:
+            return "float16"
+    return None
+
+
 def build_pipeline_options(
     *,
     threads: int = 4,
@@ -178,6 +493,8 @@ def build_pipeline_options(
     ocr_lang: str = "eng+deu",
     do_formula: bool = True,
     formula_max_tokens: int = 512,
+    formula_dtype: str | None = None,
+    formula_batch_size: int | None = None,
     device: str = "cpu",
     batch_size: int = 4,
     tesseract_cmd: str | None = None,
@@ -215,11 +532,20 @@ def build_pipeline_options(
         if tesseract_cmd:
             ocr_kwargs["tesseract_cmd"] = str(tesseract_cmd)
         opts.ocr_options = TesseractCliOcrOptions(**ocr_kwargs)
+    if formula_batch_size is None:
+        dev_str = str(device or "").lower()
+        cuda_used = dev_str.startswith("cuda") or (
+            dev_str == "auto" and _cuda_compute_capability() is not None
+        )
+        # A larger formula batch keeps the small VLM fed on CUDA; on CPU keep
+        # the upstream default to avoid excess RAM/latency.
+        formula_batch_size = 10 if cuda_used else 5
     _apply_docling_runtime_patches(
         formula_max_tokens=max(32, int(formula_max_tokens))
         if do_formula
         else None,
         skip_osd=bool(do_ocr and langs),
+        formula_batch_size=max(1, int(formula_batch_size)) if do_formula else None,
     )
     opts.do_table_structure = True
     opts.table_structure_options = TableStructureOptions(
@@ -228,12 +554,26 @@ def build_pipeline_options(
     )
     opts.do_formula_enrichment = bool(do_formula)
     if do_formula:
-        opts.code_formula_options = opts.code_formula_options.model_copy(
-            update={
-                "model_spec": opts.code_formula_options.model_spec.model_copy(
-                    update={"max_new_tokens": max(32, int(formula_max_tokens))}
+        spec = opts.code_formula_options.model_spec
+        spec_update: dict = {"max_new_tokens": max(32, int(formula_max_tokens))}
+        fdtype = formula_dtype_for_device(device, formula_dtype)
+        if fdtype:
+            try:
+                from docling.models.inference_engines.vlm import VlmEngineType
+            except Exception:
+                from docling.models.inference_engines.vlm.base import VlmEngineType
+            overrides = dict(spec.engine_overrides)
+            key = VlmEngineType.TRANSFORMERS
+            cfg = overrides.get(key)
+            if cfg is not None:
+                extra = dict(cfg.extra_config or {})
+                extra["torch_dtype"] = fdtype
+                overrides[key] = cfg.model_copy(
+                    update={"torch_dtype": fdtype, "extra_config": extra}
                 )
-            }
+                spec_update["engine_overrides"] = overrides
+        opts.code_formula_options = opts.code_formula_options.model_copy(
+            update={"model_spec": spec.model_copy(update=spec_update)}
         )
     bs = max(1, int(batch_size))
     opts.layout_batch_size = bs
@@ -256,6 +596,8 @@ def load_converter(
     ocr_lang: str = "eng+deu",
     do_formula: bool = True,
     formula_max_tokens: int = 512,
+    formula_dtype: str | None = None,
+    formula_batch_size: int | None = None,
     device: str = "cpu",
     batch_size: int = 4,
     tesseract_cmd: str | None = None,
@@ -271,12 +613,20 @@ def load_converter(
         ocr_lang=ocr_lang,
         do_formula=do_formula,
         formula_max_tokens=formula_max_tokens,
+        formula_dtype=formula_dtype,
+        formula_batch_size=formula_batch_size,
         device=device,
         batch_size=batch_size,
         tesseract_cmd=tesseract_cmd,
         tessdata_prefix=tessdata_prefix,
         extract_images=extract_images,
     )
+    try:
+        from docling.datamodel.settings import settings as docling_settings
+
+        docling_settings.debug.profile_pipeline_timings = True
+    except Exception:
+        pass
     return DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
     )
@@ -474,6 +824,12 @@ def _replace_picture_placeholders(
 def convert_chunk(converter, req: dict) -> dict:
     from docling.datamodel.base_models import ConversionStatus
 
+    global _ACTIVE_CHUNK_STATS
+    stats = _new_chunk_stats()
+    with _STATS_LOCK:
+        _ACTIVE_CHUNK_STATS = stats
+    _reset_gpu_peak()
+
     first = int(req.get("first") or 1)
     last = int(req.get("last") or 0)
     pdf = str(req["pdf"])
@@ -488,7 +844,13 @@ def convert_chunk(converter, req: dict) -> dict:
     kwargs = {}
     if first > 1 or last >= first:
         kwargs["page_range"] = (first, last if last >= first else first)
-    res = converter.convert(pdf, raises_on_error=False, **kwargs)
+    try:
+        res = converter.convert(pdf, raises_on_error=False, **kwargs)
+    except Exception:
+        with _STATS_LOCK:
+            _ACTIVE_CHUNK_STATS = None
+        raise
+    t_convert_end = time.monotonic()
     status = getattr(res, "status", None)
     if status is not None:
         try:
@@ -498,6 +860,22 @@ def convert_chunk(converter, req: dict) -> dict:
             pass
         if "FAIL" in str(status).upper():
             raise RuntimeError(f"docling conversion status {status}")
+    stages = _collect_stage_timings(res)
+    with _STATS_LOCK:
+        formula = {
+            **stats,
+            "vlm_stop_reasons": dict(stats.get("vlm_stop_reasons") or {}),
+        }
+        _ACTIVE_CHUNK_STATS = None
+    formula["vlm_seconds"] = round(float(formula.get("vlm_seconds") or 0), 3)
+    formula["code_formula_seconds"] = round(
+        float(formula.get("code_formula_seconds") or 0), 3
+    )
+    formula["tokens_per_s"] = (
+        round(float(formula["vlm_tokens"]) / float(formula["vlm_seconds"]), 2)
+        if float(formula["vlm_seconds"]) > 0
+        else 0.0
+    )
     doc = res.document
     sentinel = "<<<SHADOWSHELF_IMAGE_PLACEHOLDER>>>"
     md = doc.export_to_markdown(
@@ -525,14 +903,30 @@ def convert_chunk(converter, req: dict) -> dict:
         manifest_path,
         json.dumps({"files": assets, "figures": figures}, sort_keys=True, indent=2) + "\n",
     )
+    elapsed = time.monotonic() - t0
+    pages = len(getattr(doc, "pages", []) or [])
+    gpu = _collect_gpu_stats()
+    memory = _process_memory_stats()
+    perf = {
+        "elapsed": round(elapsed, 3),
+        "pages": pages,
+        "pages_per_min": round(pages / (elapsed / 60.0), 3) if elapsed > 0 else 0.0,
+        "convert_seconds": round(t_convert_end - t0, 3),
+        "postprocess_seconds": round(elapsed - (t_convert_end - t0), 3),
+        "stages": stages,
+        "formula": formula,
+        "gpu": gpu,
+        "memory": memory,
+    }
     return {
         "ok": True,
         "chars": len(md),
-        "pages": len(getattr(doc, "pages", []) or []),
+        "pages": pages,
         "status": str(status) if status is not None else None,
         "assets": assets,
         "figures": figures,
-        "elapsed": time.monotonic() - t0,
+        "elapsed": elapsed,
+        "perf": perf,
     }
 
 
@@ -541,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--ocr-lang", default="eng+deu")
     parser.add_argument("--formula-max-tokens", type=int, default=512)
+    parser.add_argument("--formula-dtype", default=None)
+    parser.add_argument("--formula-batch", type=int, default=None)
     parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument("--no-formula", action="store_true")
     parser.add_argument("--no-images", action="store_true")
@@ -572,6 +968,8 @@ def main(argv: list[str] | None = None) -> int:
             ocr_lang=args.ocr_lang,
             do_formula=not args.no_formula,
             formula_max_tokens=args.formula_max_tokens,
+            formula_dtype=args.formula_dtype,
+            formula_batch_size=args.formula_batch,
             extract_images=not args.no_images,
         )
         send({"type": "ready", "pid": os.getpid(), "pipeline": PIPELINE_VERSION})

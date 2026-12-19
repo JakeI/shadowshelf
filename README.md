@@ -191,8 +191,8 @@ pipeline:
   formula_max_tokens: 512   # enforced cap for CodeFormulaV2 generation
 remote:
   host: filmcutter    # port comes from ~/.ssh/config
-  workers: 2          # concurrent detached worker processes
-  threads: 8          # Docling CPU threads per worker (2 x 8 on 16 logical CPUs)
+  workers: 1          # concurrent detached worker processes (1 on 6 GB VRAM)
+  threads: 8          # Docling CPU threads per worker (i7-10700 has 16 logical CPUs)
   batch_size: 2       # Docling batch size per worker (6 GB VRAM GPU)
   priority: below_normal   # normal | below_normal | idle (Windows priority class)
 ```
@@ -200,17 +200,45 @@ remote:
 Workers claim jobs with per-key locks so multiple workers never duplicate
 chunks. They lower their own Windows process priority (`below_normal` by
 default; `idle` is even gentler) so the desktop, OS and SSH sessions preempt
-conversion load. Tune `workers`, `threads` and `batch_size` upward only for
-larger GPUs/machines; each worker loads its own Docling model set into VRAM.
+conversion load. Each worker loads its own full Docling model set and peaks
+around 3-5 GB VRAM in fp16 plus 13-14 GB system RAM on the GTX 1660 Ti. One
+worker already keeps the GPU busy and overlaps CPU OCR/parsing stages with GPU
+work; running two workers on a 6 GB card duplicates model/activation memory,
+spills into shared memory and pressures host RAM, so only raise `workers` on a
+larger GPU (12 GB+ VRAM) with ample host RAM. 8 GB VRAM gives a single worker
+comfortable headroom; 6 GB works with the fp16 formula path below.
+
+`shadowshelf status` shows live GPU memory/utilisation, worker chunk/page
+progress, recent stage/formula timings, VRAM reserved/peak and queue backlog
+throughput/ETA. It renders a colored/unicode human view on TTYs (override with
+`SHADOWSHELF_COLOR=always|never` or `NO_COLOR`), machine-readable JSON with
+`--json`, minimal grep-friendly output (or minimal JSON) with `--simple
+[--json]`, remote-only output with `--remote`, and persisted per-chunk
+performance history with `--performance`. Each worker logs a per-chunk summary
+with stage totals, CodeFormulaV2 element/token throughput and VRAM usage; those
+timings also feed the ETA estimate and are appended to
+`logs/performance.jsonl` on the remote server.
+
+Metadata-only changes (frontmatter fields, citekey/output rename) recompose from
+an existing generated Markdown body instead of rerunning Docling or re-uploading
+the PDF; conversion runs again only when the source PDF, pipeline fingerprint,
+output file or state requires it. Transient chunk caches are still removed after
+assembly.
 
 Runtime patches in the worker keep conversion throughput sane: CodeFormulaV2
 generation is capped by `pipeline.formula_max_tokens` (upstream Docling
-hardcodes 2048 tokens per formula unless clamped), and the Tesseract CLI OCR
-model skips unnecessary orientation/script-detection subprocesses when explicit
-languages (`eng+deu`) are configured. For very formula-heavy books on a small
-GPU, lowering `formula_max_tokens` (for example to 256) or setting
-`pipeline.formula: false` is the next biggest lever; lowering remote `workers`
-to 1 can also reduce VRAM contention if a 6 GB card is fully occupied.
+hardcodes 2048 tokens per formula unless clamped), on pre-Ampere CUDA GPUs
+(such as the GTX 1660 Ti) the formula VLM runs in float16 instead of the
+unsupported/slow bfloat16 path (measured ~1.4x faster and ~3x lower peak VRAM
+with equivalent output), and formula elements are batched 10 at a time on CUDA
+instead of 5. The Tesseract CLI OCR model also skips unnecessary
+orientation/script-detection subprocesses when explicit languages (`eng+deu`)
+are configured. On formula-heavy books, formula enrichment can dominate (>90%
+of a dense page); lowering `formula_max_tokens` (for example to 256) or setting
+`pipeline.formula: false` is the next biggest local lever if stage timings show
+it dominates, and an OpenAI-compatible vision endpoint can be considered for
+optional offload. When in doubt, inspect the per-chunk timings in
+`shadowshelf status` and the remote worker log first.
 
 ## Commands
 
@@ -227,6 +255,10 @@ shadowshelf update --chunk-pages 20           # resumable chunk size
 shadowshelf push                    # upload needed PDFs to remote GPU server
 shadowshelf pull                    # fetch completed remote conversions
 shadowshelf status                  # local + remote counts, pages, errors, progress
+shadowshelf status --simple         # grep-friendly minimal status
+shadowshelf status --simple --json  # minimal machine-readable JSON
+shadowshelf status --json           # full machine-readable status JSON
+shadowshelf status --remote --performance  # remote only + chunk performance history
 shadowshelf doctor                  # check paths and local tools/models
 ```
 

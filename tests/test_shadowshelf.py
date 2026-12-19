@@ -266,6 +266,45 @@ class DoclingWorkerOptionsTests(unittest.TestCase):
         )
         self.assertFalse(opts_no_images.generate_picture_images)
 
+    def test_formula_dtype_uses_float16_before_ampere(self):
+        dw = shadowshelf_docling_worker
+        from docling.models.inference_engines.vlm import VlmEngineType
+
+        from docling.models.stages.code_formula import code_formula_vlm_model as cfm
+
+        with mock.patch.object(dw, "_cuda_compute_capability", return_value=(7, 5)):
+            self.assertEqual(dw.formula_dtype_for_device("cuda"), "float16")
+            self.assertIsNone(dw.formula_dtype_for_device("cpu"))
+            opts = dw.build_pipeline_options(
+                threads=2,
+                formula_max_tokens=256,
+                formula_dtype="float16",
+                device="cpu",
+            )
+            cfg = opts.code_formula_options.model_spec.engine_overrides[
+                VlmEngineType.TRANSFORMERS
+            ]
+            self.assertEqual(cfg.torch_dtype, "float16")
+            self.assertEqual(cfg.extra_config.get("torch_dtype"), "float16")
+            self.assertEqual(opts.code_formula_options.model_spec.max_new_tokens, 256)
+            self.assertEqual(cfm.CodeFormulaVlmModel.elements_batch_size, 5)
+            dw.build_pipeline_options(threads=2, device="cuda")
+            self.assertEqual(cfm.CodeFormulaVlmModel.elements_batch_size, 10)
+            self.assertEqual(
+                dw.build_pipeline_options(
+                    threads=2, device="cuda", formula_batch_size=12
+                ).code_formula_options.model_spec.engine_overrides[
+                    VlmEngineType.TRANSFORMERS
+                ].torch_dtype,
+                "float16",
+            )
+            self.assertEqual(cfm.CodeFormulaVlmModel.elements_batch_size, 12)
+            cfm.CodeFormulaVlmModel.elements_batch_size = 5
+        with mock.patch.object(dw, "_cuda_compute_capability", return_value=(8, 6)):
+            self.assertIsNone(dw.formula_dtype_for_device("cuda"))
+        self.assertIsNone(dw.formula_dtype_for_device("cpu"))
+        self.assertEqual(dw.formula_dtype_for_device("cpu", "bfloat16"), "bfloat16")
+
     def test_formula_token_cap_and_osd_skip_patches_are_applied(self):
         dw = shadowshelf_docling_worker
         self.assertEqual(dw._clamp_generation_tokens(2048, 256), 256)
@@ -293,6 +332,64 @@ class DoclingWorkerOptionsTests(unittest.TestCase):
         df = tmod.TesseractOcrCliModel._perform_osd(object(), "does-not-exist.png")
         orientation = tmod._parse_orientation(df)
         self.assertEqual(orientation, 0)
+
+    def test_chunk_perf_timings_and_formatting(self):
+        dw = shadowshelf_docling_worker
+
+        class Scope:
+            value = "page"
+
+        class Timing:
+            scope = Scope()
+            count = 2
+            times = [1.0, 2.0]
+
+        class Res:
+            timings = {"layout": Timing()}
+
+        stages = dw._collect_stage_timings(Res())
+        self.assertEqual(stages["layout"]["scope"], "page")
+        self.assertEqual(stages["layout"]["count"], 2)
+        self.assertAlmostEqual(stages["layout"]["total_s"], 3.0)
+        self.assertAlmostEqual(stages["layout"]["avg_s"], 1.5)
+        self.assertAlmostEqual(stages["layout"]["max_s"], 2.0)
+        perf = {
+            "elapsed": 120.0,
+            "pages": 20,
+            "pages_per_min": 10.0,
+            "convert_seconds": 100.0,
+            "postprocess_seconds": 20.0,
+            "stages": stages,
+            "formula": {
+                "formula_elements": 3,
+                "code_elements": 0,
+                "vlm_batches": 1,
+                "vlm_tokens": 600,
+                "vlm_seconds": 30.0,
+                "vlm_errors": 0,
+                "vlm_stop_reasons": {"max_length": 1},
+            },
+            "gpu": {
+                "total_mb": 6144.0,
+                "reserved_mb": 3072.0,
+                "peak_reserved_mb": 3584.0,
+            },
+            "memory": {"working_set_mb": 10240.0},
+        }
+        text = dw.format_chunk_perf(perf)
+        self.assertIn("20p in 2m 00s", text)
+        self.assertIn("10.00 p/min", text)
+        self.assertIn("layout=3.0s", text)
+        self.assertIn("3 elem", text)
+        self.assertIn("20.0 tok/s", text)
+        self.assertIn("peak=3.50/6.00GB", text)
+        self.assertIn("rss=10.0GB", text)
+        self.assertEqual(dw.format_duration(45), "45s")
+        self.assertEqual(dw.format_duration(3661), "1h 01m")
+        status_text = shadowshelf._format_status_perf(perf)
+        self.assertIn("doc=1m 40s post=20s", status_text)
+        self.assertIn("formula 3 elem", status_text)
+        self.assertIn("vram reserved=3.00GB", status_text)
 
 
 class ImageAssetTests(unittest.TestCase):
@@ -483,6 +580,128 @@ class ConfigAndRemoteTests(unittest.TestCase):
             self.assertEqual(job["state"], "queued")
             self.assertTrue(job.get("stale"))
 
+    def test_remote_status_reports_gpu_progress_and_backlog(self):
+        import json as _json
+        import os as _os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            pid = _os.getpid()
+            now = shadowshelf_remote._now_iso()
+            manifest = {
+                "attachment_key": "LIVE1",
+                "page_count": 40,
+                "pipeline": {"chunk_pages": 20},
+                "engine_version": "eng",
+            }
+            (root / "incoming" / "LIVE1.json").write_text(
+                _json.dumps(manifest), encoding="utf-8"
+            )
+            current_chunk = {
+                "index": 1,
+                "number": 2,
+                "total": 2,
+                "first": 21,
+                "last": 40,
+                "pages": 20,
+                "started_at": now,
+            }
+            perf = {
+                "elapsed": 300.0,
+                "pages": 20,
+                "pages_per_min": 4.0,
+                "stages": {
+                    "doc_enrich": {
+                        "scope": "document",
+                        "count": 1,
+                        "total_s": 250.0,
+                        "avg_s": 250.0,
+                        "max_s": 250.0,
+                    }
+                },
+                "formula": {
+                    "formula_elements": 2,
+                    "vlm_tokens": 1000,
+                    "vlm_seconds": 200.0,
+                    "vlm_errors": 0,
+                    "vlm_stop_reasons": {},
+                },
+                "gpu": {
+                    "total_mb": 6144.0,
+                    "reserved_mb": 3072.0,
+                    "peak_reserved_mb": 3584.0,
+                },
+            }
+            job_status = {
+                "attachment_key": "LIVE1",
+                "state": "running",
+                "worker_pid": pid,
+                "chunks_done": 1,
+                "chunks_total": 2,
+                "pages_done": 20,
+                "pages_total": 40,
+                "pages_per_min": 12.0,
+                "eta_seconds": 100.0,
+                "current_chunk": current_chunk,
+                "last_chunk": perf,
+            }
+            (root / "jobs" / "LIVE1").mkdir(parents=True)
+            (root / "jobs" / "LIVE1" / "status.json").write_text(
+                _json.dumps(job_status), encoding="utf-8"
+            )
+            worker_status = {
+                "pid": pid,
+                "state": "running",
+                "priority": "below_normal",
+                "current_key": "LIVE1",
+                "chunks_done": 1,
+                "chunks_total": 2,
+                "pages_done": 20,
+                "pages_total": 40,
+                "pages_per_min": 12.0,
+                "eta_seconds": 100.0,
+                "current_chunk": current_chunk,
+                "last_chunk": perf,
+                "started_at": now,
+                "updated_at": now,
+            }
+            (root / "workers" / f"{pid}.json").write_text(
+                _json.dumps(worker_status), encoding="utf-8"
+            )
+            gpu = {
+                "name": "Test GPU",
+                "memory_total_mb": 6144.0,
+                "memory_used_mb": 3072.0,
+                "memory_free_mb": 3072.0,
+                "utilization_gpu_pct": 95.0,
+                "utilization_memory_pct": 2.0,
+                "temperature_c": 50.0,
+                "power_w": 70.0,
+            }
+            with mock.patch.object(
+                shadowshelf_remote, "_gpu_status", return_value=gpu
+            ):
+                status = shadowshelf_remote._status_obj(root)
+            self.assertEqual(status["gpu"], gpu)
+            self.assertEqual(status["counts"]["running"], 1)
+            rw = status["workers"][0]
+            self.assertEqual(rw["pages_done"], 20)
+            self.assertEqual(rw["pages_total"], 40)
+            self.assertEqual(rw["pages_per_min"], 12.0)
+            self.assertEqual(rw["eta_seconds"], 100.0)
+            self.assertIn("current_chunk_elapsed_seconds", rw)
+            job = [j for j in status["jobs"] if j["attachment_key"] == "LIVE1"][0]
+            self.assertEqual(job["state"], "running")
+            self.assertEqual(job["last_chunk"]["pages"], 20)
+            self.assertIn("current_chunk_elapsed_seconds", job)
+            backlog = status["backlog"]
+            self.assertEqual(backlog["pages_done"], 20)
+            self.assertEqual(backlog["pages_total"], 40)
+            self.assertEqual(backlog["pages_remaining"], 20)
+            self.assertEqual(backlog["throughput_pages_per_min"], 12.0)
+            self.assertAlmostEqual(backlog["eta_seconds"], 100.0)
+
     def test_push_restarts_workers_when_queued_jobs_remain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -619,7 +838,37 @@ class ConfigAndRemoteTests(unittest.TestCase):
                     '{"files":["fig-p0001-001.png","fig-p0001-001.txt"],"figures":1}\n',
                     encoding="utf-8",
                 )
-                return {"ok": True, "elapsed": 0.1}
+                return {
+                    "ok": True,
+                    "elapsed": 0.1,
+                    "perf": {
+                        "elapsed": 0.1,
+                        "pages": 1,
+                        "pages_per_min": 600.0,
+                        "convert_seconds": 0.08,
+                        "postprocess_seconds": 0.02,
+                        "stages": {
+                            "doc_build": {
+                                "scope": "document",
+                                "count": 1,
+                                "total_s": 0.08,
+                                "avg_s": 0.08,
+                                "max_s": 0.08,
+                            }
+                        },
+                        "formula": {
+                            "formula_elements": 0,
+                            "code_elements": 0,
+                            "vlm_batches": 0,
+                            "vlm_tokens": 0,
+                            "vlm_seconds": 0.0,
+                            "vlm_errors": 0,
+                            "vlm_stop_reasons": {},
+                        },
+                        "gpu": None,
+                        "memory": None,
+                    },
+                }
 
             with mock.patch.object(
                 shadowshelf_remote, "_load_cached_converter", return_value=object()
@@ -639,6 +888,10 @@ class ConfigAndRemoteTests(unittest.TestCase):
             )
             self.assertEqual(out_obj["state"], "done")
             self.assertEqual(out_obj["assets_count"], 2)
+            self.assertEqual(out_obj["pages_done"], 1)
+            self.assertEqual(out_obj["pages_total"], 1)
+            self.assertEqual(out_obj["perf"]["measured_pages"], 1)
+            self.assertIn("last_chunk", out_obj["perf"])
             with zipfile.ZipFile(root / "out" / "JOB1.assets.zip") as zf:
                 self.assertEqual(
                     sorted(zf.namelist()),
@@ -646,6 +899,327 @@ class ConfigAndRemoteTests(unittest.TestCase):
                 )
             st = shadowshelf_remote._status_obj(root)
             self.assertEqual(st["counts"]["done"], 1)
+            self.assertTrue((root / "logs" / "performance.jsonl").exists())
+            perf_status = shadowshelf_remote._status_obj(
+                root, include_performance=True
+            )
+            self.assertEqual(perf_status["performance"]["total_records"], 1)
+
+    def test_status_cli_json_simple_remote_and_human_modes(self):
+        import contextlib
+        import io
+        import json as _json
+        import os as _os
+
+        last_chunk = {
+            "elapsed": 300.0,
+            "pages": 20,
+            "pages_per_min": 4.0,
+            "stages": {
+                "doc_enrich": {
+                    "scope": "document",
+                    "count": 1,
+                    "total_s": 250.0,
+                }
+            },
+            "formula": {
+                "formula_elements": 2,
+                "vlm_tokens": 1000,
+                "vlm_seconds": 200.0,
+            },
+            "gpu": {
+                "total_mb": 6144.0,
+                "reserved_mb": 3072.0,
+                "peak_reserved_mb": 3584.0,
+            },
+        }
+        chunk = {
+            "index": 13,
+            "number": 14,
+            "total": 53,
+            "first": 261,
+            "last": 280,
+            "pages": 20,
+            "started_at": "2026-12-19T01:59:00+00:00",
+        }
+        data = {
+            "schema": "shadowshelf-status-v1",
+            "generated_at": "2026-12-19T02:00:00+00:00",
+            "ready": False,
+            "state": "running",
+            "local": {
+                "initialized": True,
+                "config_path": None,
+                "state_dir": "/tmp/state",
+                "output_dir": "/tmp/out",
+                "engine_version": "eng",
+                "last_finished": "2026-12-19T01:00:00+00:00",
+                "last_pull_finished": None,
+                "last_summary": {"jobs": 1},
+                "last_push": None,
+                "last_pull": None,
+                "documents": {
+                    "by_status": {"ok": 4},
+                    "ok": 4,
+                    "indexed_pages": 36,
+                },
+                "in_progress": [],
+                "errors": [],
+                "chunk_cache": {"documents": 0, "bytes": 0},
+                "markdown_files": 4,
+                "library_bib_bytes": 1000,
+                "index_tsv_bytes": 500,
+            },
+            "remote": {
+                "reachable": True,
+                "config": {"host": "filmcutter", "root": "C:/tmp"},
+                "generated_at": "2026-12-19T02:00:00+00:00",
+                "gpu": {
+                    "name": "GTX 1660 Ti",
+                    "memory_used_mb": 4096,
+                    "memory_total_mb": 6144,
+                    "utilization_gpu_pct": 88,
+                    "utilization_memory_pct": 5,
+                    "temperature_c": 50,
+                    "power_w": 80,
+                },
+                "workers": [
+                    {
+                        "pid": 123,
+                        "state": "running",
+                        "priority": "below_normal",
+                        "current_key": "ZZGNRZJA",
+                        "chunks_done": 13,
+                        "chunks_total": 53,
+                        "pages_done": 260,
+                        "pages_total": 1060,
+                        "pages_per_min": 3.2,
+                        "eta_seconds": 3600,
+                        "current_chunk": chunk,
+                        "current_chunk_elapsed_seconds": 83,
+                    }
+                ],
+                "counts": {"queued": 818, "running": 1, "done": 1, "error": 0},
+                "chunks": {"done": 34, "total": 7889},
+                "backlog": {
+                    "pages_done": 660,
+                    "pages_total": 149773,
+                    "pages_remaining": 149113,
+                    "throughput_pages_per_min": 3.2,
+                    "eta_seconds": 2795400,
+                },
+                "jobs": [
+                    {
+                        "attachment_key": "ZZGNRZJA",
+                        "state": "running",
+                        "chunks_done": 13,
+                        "chunks_total": 53,
+                        "pages_done": 260,
+                        "pages_total": 1060,
+                        "pages_per_min": 3.2,
+                        "eta_seconds": 3600,
+                        "current_chunk": chunk,
+                        "current_chunk_elapsed_seconds": 83,
+                        "last_chunk": last_chunk,
+                    },
+                    {
+                        "attachment_key": "P6BWJSBZ",
+                        "state": "queued",
+                        "chunks_total": 33,
+                        "pages_total": 650,
+                    },
+                ],
+                "performance": {
+                    "total_records": 1,
+                    "records": [
+                        {
+                            "finished_at": "2026-12-19T01:42:02+00:00",
+                            "job": "LIVE1",
+                            "chunk": 1,
+                            "chunk_total": 2,
+                            "pages": 20,
+                            "seconds": 300.0,
+                            "pages_per_min": 4.0,
+                            "stages": {"doc_enrich": 250.0, "ocr": 12.0},
+                            "formula": {
+                                "elements": 2,
+                                "vlm_tokens": 1000,
+                                "tokens_per_s": 5.0,
+                            },
+                            "gpu": {
+                                "peak_reserved_mb": 3584.0,
+                                "total_mb": 6144.0,
+                            },
+                        }
+                    ],
+                },
+            },
+        }
+
+        def run(args):
+            buf = io.StringIO()
+            with mock.patch.object(
+                shadowshelf, "_collect_status_data", return_value=data
+            ), contextlib.redirect_stdout(buf):
+                rc = shadowshelf.cmd_status(args)
+            self.assertEqual(rc, 0)
+            return buf.getvalue()
+
+        full = _json.loads(
+            run(argparse.Namespace(json=True, simple=False, remote=False, performance=True))
+        )
+        self.assertEqual(full["schema"], "shadowshelf-status-v1")
+        self.assertEqual(full["state"], "running")
+        self.assertIn("local", full)
+        self.assertEqual(full["remote"]["performance"]["total_records"], 1)
+
+        simple_json = _json.loads(
+            run(argparse.Namespace(json=True, simple=True, remote=False, performance=False))
+        )
+        self.assertEqual(simple_json["state"], "running")
+        self.assertEqual(simple_json["pages_done"], 660)
+        self.assertEqual(simple_json["eta_seconds"], 2795400)
+        self.assertNotIn("local", simple_json)
+        self.assertNotIn("remote", simple_json)
+
+        simple_text = run(
+            argparse.Namespace(json=False, simple=True, remote=False, performance=False)
+        )
+        self.assertIn("ready: false\n", simple_text)
+        self.assertIn("state: running\n", simple_text)
+        self.assertIn("pages_done: 660\n", simple_text)
+        self.assertIn("eta_seconds: 2795400 (", simple_text)
+        self.assertNotIn("\x1b[", simple_text)
+
+        remote_json = _json.loads(
+            run(argparse.Namespace(json=True, simple=False, remote=True, performance=True))
+        )
+        self.assertNotIn("local", remote_json)
+        self.assertIn("remote", remote_json)
+        self.assertEqual(remote_json["remote"]["performance"]["total_records"], 1)
+
+        with mock.patch.dict(_os.environ, {"SHADOWSHELF_COLOR": "always"}, clear=False):
+            human_color = run(
+                argparse.Namespace(json=False, simple=False, remote=True, performance=True)
+            )
+        self.assertIn("\x1b[", human_color)
+        self.assertIn("GTX 1660 Ti", human_color)
+        self.assertIn("Performance history", human_color)
+        self.assertIn("ZZGNRZJA", human_color)
+        self.assertIn("█", human_color)
+        with mock.patch.dict(_os.environ, {"SHADOWSHELF_COLOR": "never"}, clear=False):
+            human_plain = run(
+                argparse.Namespace(json=False, simple=False, remote=True, performance=True)
+            )
+        self.assertNotIn("\x1b[", human_plain)
+        self.assertIn("Performance history", human_plain)
+
+    def test_performance_history_append_and_status_include(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            (root / "incoming" / "P1.json").write_text(
+                _json.dumps(
+                    {
+                        "attachment_key": "P1",
+                        "page_count": 40,
+                        "pipeline": {"chunk_pages": 20},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "jobs" / "P1").mkdir(parents=True)
+            history_item = {
+                "index": 0,
+                "number": 1,
+                "total": 2,
+                "first": 1,
+                "last": 20,
+                "pages": 20,
+                "seconds": 120.0,
+                "pages_per_min": 10.0,
+                "finished_at": "2026-12-19T01:00:00+00:00",
+                "stages": {"doc_enrich": {"total_s": 100.0}, "ocr": 5.0},
+                "formula": {
+                    "formula_elements": 3,
+                    "vlm_tokens": 900,
+                    "vlm_seconds": 90.0,
+                    "vlm_errors": 0,
+                    "vlm_stop_reasons": {"unspecified": 3},
+                },
+                "gpu": {
+                    "total_mb": 6144.0,
+                    "reserved_mb": 3072.0,
+                    "peak_reserved_mb": 3456.0,
+                },
+                "memory": None,
+            }
+            (root / "jobs" / "P1" / "status.json").write_text(
+                _json.dumps(
+                    {
+                        "attachment_key": "P1",
+                        "state": "running",
+                        "worker_pid": 99999999,
+                        "chunks_done": 1,
+                        "chunks_total": 2,
+                        "chunk_history": [history_item],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            direct_record = shadowshelf_remote._make_performance_record(
+                "P0", history_item, eta_seconds=60.0
+            )
+            shadowshelf_remote._append_performance_record(root, direct_record)
+            self.assertTrue((root / "logs" / "performance.jsonl").exists())
+            file_records = shadowshelf_remote._read_performance_records(root)
+            self.assertEqual(len(file_records), 1)
+            self.assertEqual(file_records[0]["formula"]["elements"], 3)
+            self.assertEqual(file_records[0]["formula"]["tokens_per_s"], 10.0)
+            self.assertEqual(file_records[0]["stages"]["doc_enrich"], 100.0)
+            status = shadowshelf_remote._status_obj(root, include_performance=True)
+            perf = status["performance"]
+            self.assertEqual(perf["total_records"], 2)
+            self.assertEqual(
+                sorted(r["job"] for r in perf["records"]), ["P0", "P1"]
+            )
+            self.assertEqual(perf["records"][1]["formula"]["vlm_tokens"], 900)
+            self.assertNotIn(
+                "performance", shadowshelf_remote._status_obj(root)
+            )
+
+    def test_reusable_output_path_supports_metadata_rename_without_reconvert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "data"
+            output_dir.mkdir()
+            old_path = output_dir / "old_citekey" / "doc.md"
+            old_path.parent.mkdir()
+            old_path.write_text("---\ntitle: old\n---\n\nbody\n", encoding="utf-8")
+            new_path = output_dir / "new_citekey" / "doc.md"
+            old = {"output_rel": "old_citekey/doc.md"}
+            self.assertEqual(
+                shadowshelf._reusable_output_path(output_dir, old, new_path),
+                old_path,
+            )
+            self.assertIsNone(
+                shadowshelf._reusable_output_path(
+                    output_dir, {"output_rel": "missing.md"}, new_path
+                )
+            )
+            new_path.parent.mkdir()
+            new_path.write_text("---\ntitle: new\n---\n\nbody\n", encoding="utf-8")
+            self.assertEqual(
+                shadowshelf._reusable_output_path(output_dir, old, new_path),
+                old_path,
+            )
+            self.assertEqual(
+                shadowshelf._reusable_output_path(
+                    output_dir, {"output_rel": "missing.md"}, new_path
+                ),
+                new_path,
+            )
 
     def test_apply_worker_priority_accepts_known_values(self):
         got = shadowshelf_remote._apply_worker_priority("below_normal")

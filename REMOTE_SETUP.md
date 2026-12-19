@@ -11,16 +11,18 @@ GeForce GTX 1660 Ti (6 GB VRAM) and driver 610.88. Do not run full-scale jobs
 through the existing Python interpreter from `C:\Users\xn2402\...`; create the
 dedicated venv below. The worker clamps CodeFormulaV2 to the configured
 `pipeline.formula_max_tokens` and skips unnecessary Tesseract OSD subprocesses
-for explicit OCR languages; see the remote tuning notes in `README.md` if the
-6 GB card is saturated (lower `formula_max_tokens`, `workers` or
-`batch_size`, or disable `formula` for formula-heavy books).
+for explicit OCR languages; see the remote tuning notes in `README.md`.
 
 The default Linux-side configuration (`~/conf/shadowshelf/shadowshelf.yml`,
-linked to `~/.config/shadowshelf/config.yml`) runs two concurrent detached workers
-with `threads: 8`, `batch_size: 2` and Windows priority `below_normal`, which
-saturates CPU/GPU while keeping the desktop and SSH sessions responsive. If a
-worker hits CUDA out-of-memory on the 6 GB card, lower `batch_size` or
-`workers`; if the server has more VRAM later, raise them cautiously.
+linked to `~/.config/shadowshelf/config.yml`) runs one detached worker with
+`threads: 8`, `batch_size: 2` and Windows priority `below_normal`. Each Docling
+worker loads its own full model set and peaks around 3-5 GB VRAM in fp16 plus
+13-14 GB system RAM. A second worker on the 6 GB GTX 1660 Ti duplicates model
+and activation memory, spills into shared memory and pressures host RAM; one
+worker uses the same GPU pipeline (staged layout/OCR/table/formula execution)
+without that contention. If a worker hits CUDA out-of-memory on the 6 GB card,
+lower `batch_size` first; if the server has a 12 GB+ GPU with ample host RAM
+later, raise `workers` cautiously.
 
 ## 1. Install Python 3.12 and Tesseract
 

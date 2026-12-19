@@ -40,6 +40,88 @@ def _now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _elapsed_since(iso: str | None, now: _dt.datetime | None = None) -> float | None:
+    if not iso:
+        return None
+    try:
+        dt = _dt.datetime.fromisoformat(str(iso))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        current = now or _dt.datetime.now(_dt.timezone.utc)
+        return round(max(0.0, (current - dt).total_seconds()), 1)
+    except Exception:
+        return None
+
+
+def _optional_float(value) -> float | None:
+    try:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or text.upper() in ("N/A", "[N/A]", "NOT SUPPORTED"):
+            return None
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _gpu_status() -> dict | None:
+    """Query nvidia-smi for live GPU memory/utilisation telemetry."""
+    fields = (
+        "name",
+        "memory.total",
+        "memory.used",
+        "memory.free",
+        "utilization.gpu",
+        "utilization.memory",
+        "temperature.gpu",
+        "power.draw",
+    )
+    cmd = [
+        "nvidia-smi",
+        f"--query-gpu={','.join(fields)}",
+        "--format=csv,noheader,nounits",
+    ]
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 5,
+        "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    lines = [
+        line.strip()
+        for line in str(getattr(proc, "stdout", "") or "").splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return None
+    parts = [p.strip() for p in lines[0].split(",")]
+    if len(parts) < len(fields):
+        return None
+    def _rounded(value):
+        number = _optional_float(value)
+        return round(number, 1) if number is not None else None
+
+    return {
+        "name": parts[0],
+        "memory_total_mb": _rounded(parts[1]),
+        "memory_used_mb": _rounded(parts[2]),
+        "memory_free_mb": _rounded(parts[3]),
+        "utilization_gpu_pct": _rounded(parts[4]),
+        "utilization_memory_pct": _rounded(parts[5]),
+        "temperature_c": _rounded(parts[6]),
+        "power_w": _rounded(parts[7]),
+    }
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
@@ -274,6 +356,169 @@ def _chunk_ranges(page_count: int, chunk_pages: int) -> list[tuple[int, int]]:
     ]
 
 
+def _rate_and_eta(
+    history: list[dict], pages_done: int, pages_total: int, *, window: int = 5
+) -> tuple[float | None, float | None]:
+    recent = [h for h in history[-max(1, window):] if isinstance(h, dict)]
+    pages = sum(int(h.get("pages") or 0) for h in recent)
+    seconds = sum(float(h.get("seconds") or 0) for h in recent)
+    if pages <= 0 or seconds <= 0:
+        return (None, None)
+    rate = pages / (seconds / 60.0)
+    remaining = max(0, int(pages_total) - int(pages_done))
+    eta = remaining / (rate / 60.0) if rate > 0 else None
+    return (rate, eta)
+
+
+def _compact_stage_totals(stages: dict | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not isinstance(stages, dict):
+        return out
+    for name, info in stages.items():
+        total = info
+        if isinstance(info, dict):
+            total = info.get("total_s")
+            if total is None:
+                total = info.get("total")
+        try:
+            out[str(name)] = round(float(total), 3)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _normalize_formula_perf(formula: dict | None) -> dict:
+    if not isinstance(formula, dict):
+        return {}
+    tokens = int(formula.get("vlm_tokens") or 0)
+    seconds = float(formula.get("vlm_seconds") or 0.0)
+    formula_elements = int(formula.get("formula_elements") or 0)
+    code_elements = int(formula.get("code_elements") or 0)
+    return {
+        "elements": formula_elements + code_elements,
+        "formula_elements": formula_elements,
+        "code_elements": code_elements,
+        "vlm_batches": int(formula.get("vlm_batches") or 0),
+        "vlm_tokens": tokens,
+        "vlm_seconds": round(seconds, 3),
+        "tokens_per_s": round(tokens / seconds, 2)
+        if seconds > 0 and tokens > 0
+        else None,
+        "vlm_errors": int(formula.get("vlm_errors") or 0),
+        "vlm_stop_reasons": dict(formula.get("vlm_stop_reasons") or {}),
+    }
+
+
+def _make_performance_record(
+    job_key: str, history_record: dict, *, eta_seconds: float | None = None
+) -> dict:
+    gpu = history_record.get("gpu")
+    if isinstance(gpu, dict):
+        gpu = {
+            "device": gpu.get("device"),
+            "total_mb": gpu.get("total_mb"),
+            "allocated_mb": gpu.get("allocated_mb"),
+            "reserved_mb": gpu.get("reserved_mb"),
+            "peak_allocated_mb": gpu.get("peak_allocated_mb"),
+            "peak_reserved_mb": gpu.get("peak_reserved_mb"),
+        }
+    else:
+        gpu = None
+    memory = history_record.get("memory")
+    if not isinstance(memory, dict):
+        memory = None
+    try:
+        seconds = round(float(history_record.get("seconds") or 0.0), 3)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    try:
+        rate = history_record.get("pages_per_min")
+        rate = round(float(rate), 3) if rate is not None else None
+    except (TypeError, ValueError):
+        rate = None
+    eta_value = (
+        eta_seconds
+        if eta_seconds is not None
+        else history_record.get("eta_seconds")
+    )
+    return {
+        "finished_at": history_record.get("finished_at"),
+        "job": job_key,
+        "chunk": history_record.get("number") or history_record.get("chunk"),
+        "chunk_total": history_record.get("total") or history_record.get("chunk_total"),
+        "first": history_record.get("first"),
+        "last": history_record.get("last"),
+        "pages": int(history_record.get("pages") or 0),
+        "seconds": seconds,
+        "pages_per_min": rate,
+        "stages": _compact_stage_totals(history_record.get("stages")),
+        "formula": _normalize_formula_perf(history_record.get("formula")),
+        "gpu": gpu,
+        "memory": memory,
+        "eta_seconds": round(float(eta_value), 1)
+        if eta_value is not None
+        else None,
+    }
+
+
+def _append_performance_record(root: Path, record: dict) -> None:
+    path = root / "logs" / "performance.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        )
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception:
+        # Performance history must never break conversion.
+        pass
+
+
+def _read_performance_records(root: Path) -> list[dict]:
+    path = root / "logs" / "performance.jsonl"
+    records: list[dict] = []
+    if not path.exists():
+        return records
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("job"):
+                    records.append(obj)
+    except OSError:
+        return []
+    return records
+
+
+def _sync_performance_history(root: Path, job_key: str, history: list) -> None:
+    """Persist any chunk history records not yet present in performance.jsonl.
+
+    This also backfills history after a worker upgrade/restart, where older
+    chunks may only exist in jobs/<key>/status.json.
+    """
+    existing: set[tuple] = set()
+    for rec in _read_performance_records(root):
+        existing.add((rec.get("job"), rec.get("chunk"), rec.get("finished_at")))
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        rec = _make_performance_record(job_key, item)
+        sig = (rec.get("job"), rec.get("chunk"), rec.get("finished_at"))
+        if sig in existing:
+            continue
+        _append_performance_record(root, rec)
+        existing.add(sig)
+
+
 def _chunk_filename(index: int, first: int, last: int) -> str:
     return f"chunk-{index:05d}-{first:06d}-{last:06d}.md"
 
@@ -400,8 +645,28 @@ def _load_cached_converter(converters: dict, manifest: dict):
                 _log("torch unavailable while checking CUDA; falling back to CPU")
                 cfg = dict(cfg, device="cpu")
                 key = tuple(sorted(cfg.items()))
-        _log(f"loading Docling converter config={cfg}")
+        try:
+            fdtype = dw.formula_dtype_for_device(cfg.get("device"), None)
+        except Exception:
+            fdtype = None
+        _log(
+            f"loading Docling converter config={cfg} "
+            f"formula_dtype={fdtype or 'model-default'}"
+        )
+        t_load = time.monotonic()
         conv = dw.load_converter(**cfg)
+        load_seconds = time.monotonic() - t_load
+        gpu = dw._collect_gpu_stats()
+        gpu_note = ""
+        if gpu:
+            gpu_note = (
+                f" vram reserved={float(gpu.get('reserved_mb') or 0) / 1024:.2f}GB"
+                f" allocated={float(gpu.get('allocated_mb') or 0) / 1024:.2f}GB"
+                f"/{float(gpu.get('total_mb') or 0) / 1024:.2f}GB"
+            )
+        _log(
+            f"Docling converter loaded in {dw.format_duration(load_seconds)}{gpu_note}"
+        )
         converters[key] = conv
     return conv
 
@@ -438,6 +703,12 @@ def _process_job(
     started = time.monotonic()
     started_at = _now_iso()
     job_status_path = root / "jobs" / key / "status.json"
+    status: dict | None = None
+    history: list[dict] = []
+    measured_seconds = 0.0
+    measured_pages = 0
+    pages_done = 0
+    pages_total = 0
     try:
         if not key or not _KEY_RE.fullmatch(key):
             raise ValueError(f"invalid attachment key: {key!r}")
@@ -457,11 +728,41 @@ def _process_job(
         job_dir, paths, missing = _prepare_job_chunks(root, key, manifest)
         total = len(paths)
         done = total - len(missing)
+        page_count = int(manifest.get("page_count") or 0)
+        chunk_pages = int(pipeline.get("chunk_pages") or 20)
+        ranges = _chunk_ranges(page_count, chunk_pages)
+        pages_total = sum(max(0, last - first + 1) for first, last in ranges)
+        missing_indices = {idx for idx, _, _, _ in missing}
+        pages_done = sum(
+            max(0, last - first + 1)
+            for idx, (first, last) in enumerate(ranges)
+            if idx not in missing_indices
+        )
+        previous = _read_json(job_status_path) or {}
+        same_source = (
+            previous.get("source_size") == manifest.get("source_size")
+            and previous.get("source_mtime_ns") == manifest.get("source_mtime_ns")
+        )
+        if same_source:
+            history = [
+                h
+                for h in (previous.get("chunk_history") or [])
+                if isinstance(h, dict)
+            ][-20:]
+            try:
+                measured_seconds = float(previous.get("measured_seconds") or 0)
+                measured_pages = int(previous.get("measured_pages") or 0)
+            except (TypeError, ValueError):
+                measured_seconds = 0.0
+                measured_pages = 0
+        initial_rate, initial_eta = _rate_and_eta(history, pages_done, pages_total)
         status = {
             "attachment_key": key,
             "state": "running",
             "chunks_done": done,
             "chunks_total": total,
+            "pages_done": pages_done,
+            "pages_total": pages_total,
             "started_at": started_at,
             "updated_at": _now_iso(),
             "duration": 0.0,
@@ -470,6 +771,13 @@ def _process_job(
             "source_mtime_ns": manifest.get("source_mtime_ns"),
             "page_count": manifest.get("page_count"),
             "worker_pid": pid,
+            "current_chunk": None,
+            "last_chunk": previous.get("last_chunk") if same_source else None,
+            "chunk_history": history,
+            "measured_seconds": round(measured_seconds, 3),
+            "measured_pages": measured_pages,
+            "pages_per_min": round(initial_rate, 3) if initial_rate else None,
+            "eta_seconds": round(initial_eta, 1) if initial_eta is not None else None,
         }
         _atomic_write_json(job_status_path, status)
         _write_worker_status(
@@ -480,12 +788,66 @@ def _process_job(
             current_key=key,
             chunks_done=done,
             chunks_total=total,
+            pages_done=pages_done,
+            pages_total=pages_total,
+            current_chunk=None,
+            last_chunk=status.get("last_chunk"),
+            measured_seconds=status["measured_seconds"],
+            measured_pages=measured_pages,
+            pages_per_min=status.get("pages_per_min"),
+            eta_seconds=status.get("eta_seconds"),
             started_at=started_at,
             worker_pid=pid,
         )
-        _log(f"job {key}: {done}/{total} chunks already cached, {len(missing)} to convert")
+        _log(
+            f"job {key}: {done}/{total} chunks already cached, "
+            f"{len(missing)} to convert ({pages_done}/{pages_total} pages)"
+        )
         for idx, first, last, out_path in missing:
-            _log(f"job {key}: chunk {idx + 1}/{total} pages {first}-{last}")
+            chunk_number = idx + 1
+            chunk_page_count = max(0, last - first + 1)
+            chunk_started_at = _now_iso()
+            current_chunk = {
+                "index": idx,
+                "number": chunk_number,
+                "total": total,
+                "first": first,
+                "last": last,
+                "pages": chunk_page_count,
+                "started_at": chunk_started_at,
+            }
+            status.update(
+                {
+                    "current_chunk": current_chunk,
+                    "duration": time.monotonic() - started,
+                    "updated_at": chunk_started_at,
+                }
+            )
+            _atomic_write_json(job_status_path, status)
+            _write_worker_status(
+                root,
+                pid,
+                priority=priority,
+                state="running",
+                current_key=key,
+                chunks_done=done,
+                chunks_total=total,
+                pages_done=pages_done,
+                pages_total=pages_total,
+                current_chunk=current_chunk,
+                last_chunk=status.get("last_chunk"),
+                measured_seconds=status.get("measured_seconds"),
+                measured_pages=status.get("measured_pages"),
+                pages_per_min=status.get("pages_per_min"),
+                eta_seconds=status.get("eta_seconds"),
+                started_at=started_at,
+            )
+            _log(
+                f"job {key}: chunk {chunk_number}/{total} pages {first}-{last} "
+                f"({chunk_page_count}p, {done}/{total} chunks, "
+                f"{pages_done}/{pages_total} pages)"
+            )
+            chunk_started = time.monotonic()
             res = dw.convert_chunk(
                 converter,
                 {
@@ -501,18 +863,81 @@ def _process_job(
                     "tessdata_prefix": tessdata_prefix,
                 },
             )
+            chunk_elapsed = time.monotonic() - chunk_started
             if not _validate_chunk_files(out_path):
                 raise RuntimeError(
                     f"docling produced incomplete chunk output/assets for {out_path.name}"
                 )
+            perf = res.get("perf") if isinstance(res.get("perf"), dict) else None
+            if perf is None:
+                elapsed_res = float(res.get("elapsed") or chunk_elapsed)
+                perf = {
+                    "elapsed": round(elapsed_res, 3),
+                    "pages": chunk_page_count,
+                    "pages_per_min": round(
+                        chunk_page_count / (elapsed_res / 60.0), 3
+                    )
+                    if elapsed_res > 0
+                    else 0.0,
+                    "convert_seconds": None,
+                    "postprocess_seconds": None,
+                    "stages": {},
+                    "formula": {},
+                    "gpu": None,
+                    "memory": None,
+                }
+            else:
+                perf = dict(perf)
+                if not perf.get("elapsed"):
+                    perf["elapsed"] = round(chunk_elapsed, 3)
+                if not perf.get("pages"):
+                    perf["pages"] = chunk_page_count
+                elapsed_value = float(perf.get("elapsed") or 0)
+                if not perf.get("pages_per_min") and elapsed_value > 0:
+                    perf["pages_per_min"] = round(
+                        chunk_page_count / (elapsed_value / 60.0), 3
+                    )
+            chunk_elapsed = float(perf.get("elapsed") or chunk_elapsed)
             done += 1
+            pages_done = min(pages_total, pages_done + chunk_page_count)
+            measured_seconds += chunk_elapsed
+            measured_pages += chunk_page_count
+            record = {
+                "index": idx,
+                "number": chunk_number,
+                "total": total,
+                "first": first,
+                "last": last,
+                "pages": chunk_page_count,
+                "seconds": round(chunk_elapsed, 3),
+                "pages_per_min": perf.get("pages_per_min"),
+                "finished_at": _now_iso(),
+                "stages": perf.get("stages") or {},
+                "formula": perf.get("formula") or {},
+                "gpu": perf.get("gpu"),
+                "memory": perf.get("memory"),
+                "convert_seconds": perf.get("convert_seconds"),
+                "postprocess_seconds": perf.get("postprocess_seconds"),
+            }
+            history = (history + [record])[-20:]
+            rate, eta = _rate_and_eta(history, pages_done, pages_total)
+            record["eta_seconds"] = round(eta, 1) if eta is not None else None
             duration = time.monotonic() - started
             status.update(
                 {
                     "chunks_done": done,
                     "chunks_total": total,
+                    "pages_done": pages_done,
+                    "pages_total": pages_total,
                     "duration": duration,
                     "updated_at": _now_iso(),
+                    "current_chunk": None,
+                    "last_chunk": perf,
+                    "chunk_history": history,
+                    "measured_seconds": round(measured_seconds, 3),
+                    "measured_pages": measured_pages,
+                    "pages_per_min": round(rate, 3) if rate else None,
+                    "eta_seconds": round(eta, 1) if eta is not None else None,
                 }
             )
             _atomic_write_json(job_status_path, status)
@@ -524,11 +949,22 @@ def _process_job(
                 current_key=key,
                 chunks_done=done,
                 chunks_total=total,
+                pages_done=pages_done,
+                pages_total=pages_total,
+                current_chunk=None,
+                last_chunk=perf,
+                measured_seconds=status["measured_seconds"],
+                measured_pages=measured_pages,
+                pages_per_min=status["pages_per_min"],
+                eta_seconds=status["eta_seconds"],
                 started_at=started_at,
             )
+            _sync_performance_history(root, key, history)
+            perf_line = dw.format_chunk_perf(perf)
+            eta_note = f" | eta {dw.format_duration(eta)}" if eta is not None else ""
             _log(
-                f"job {key}: chunk {idx + 1}/{total} done in "
-                f"{float(res.get('elapsed') or 0):.1f}s"
+                f"job {key}: chunk {chunk_number}/{total} pages {first}-{last} done: "
+                f"{perf_line}{eta_note}"
             )
         parts = []
         asset_files: dict[str, Path] = {}
@@ -567,6 +1003,17 @@ def _process_job(
                 pass
         _atomic_write_text(out_md, body)
         duration = time.monotonic() - started
+        overall_rate = (
+            round(measured_pages / (measured_seconds / 60.0), 3)
+            if measured_seconds > 0 and measured_pages > 0
+            else None
+        )
+        out_perf = {
+            "measured_seconds": round(measured_seconds, 3),
+            "measured_pages": measured_pages,
+            "pages_per_min": overall_rate,
+            "last_chunk": (status or {}).get("last_chunk"),
+        }
         _atomic_write_json(
             out_json,
             {
@@ -578,11 +1025,14 @@ def _process_job(
                 "page_count": manifest.get("page_count"),
                 "chunks_done": total,
                 "chunks_total": total,
+                "pages_done": pages_total,
+                "pages_total": pages_total,
                 "duration": duration,
                 "chars": len(body),
                 "figures": len(asset_files),
                 "assets_zip": out_zip.name,
                 "assets_count": len(asset_files),
+                "perf": out_perf,
                 "completed_at": _now_iso(),
                 "updated_at": _now_iso(),
             },
@@ -594,7 +1044,13 @@ def _process_job(
                 p.unlink()
             except OSError:
                 pass
-        _log(f"job {key}: done, {len(body)} chars, {len(asset_files)} assets, {duration:.1f}s")
+        perf_note = (
+            f", {overall_rate:.2f} p/min measured" if overall_rate else ""
+        )
+        _log(
+            f"job {key}: done, {len(body)} chars, {len(asset_files)} assets, "
+            f"{duration:.1f}s{perf_note}"
+        )
         _write_worker_status(
             root,
             pid,
@@ -603,23 +1059,42 @@ def _process_job(
             current_key=None,
             chunks_done=0,
             chunks_total=0,
+            pages_done=0,
+            pages_total=0,
+            current_chunk=None,
+            last_chunk=None,
+            measured_seconds=0.0,
+            measured_pages=0,
+            pages_per_min=None,
+            eta_seconds=None,
         )
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=12)}"
         duration = time.monotonic() - started
         _log(f"job {key}: ERROR {err}")
         try:
-            _atomic_write_json(
-                job_status_path,
-                {
+            if status is not None:
+                status.update(
+                    {
+                        "state": "error",
+                        "error": err,
+                        "duration": duration,
+                        "updated_at": _now_iso(),
+                        "worker_pid": pid,
+                        "current_chunk": None,
+                    }
+                )
+                error_status = status
+            else:
+                error_status = {
                     "attachment_key": key,
                     "state": "error",
                     "error": err,
                     "duration": duration,
                     "updated_at": _now_iso(),
                     "worker_pid": pid,
-                },
-            )
+                }
+            _atomic_write_json(job_status_path, error_status)
         except Exception:
             pass
         try:
@@ -645,6 +1120,16 @@ def _process_job(
             priority=priority,
             state="idle",
             current_key=None,
+            chunks_done=0,
+            chunks_total=0,
+            pages_done=0,
+            pages_total=0,
+            current_chunk=None,
+            last_chunk=None,
+            measured_seconds=0.0,
+            measured_pages=0,
+            pages_per_min=None,
+            eta_seconds=None,
             last_error=f"{key}: {err.splitlines()[0] if err else ''}",
         )
 
@@ -766,6 +1251,14 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 current_key=None,
                 chunks_done=0,
                 chunks_total=0,
+                pages_done=0,
+                pages_total=0,
+                current_chunk=None,
+                last_chunk=None,
+                measured_seconds=0.0,
+                measured_pages=0,
+                pages_per_min=None,
+                eta_seconds=None,
             )
             # Stay around briefly for newly pushed jobs. If another worker
             # still has pending/claimed work, remain available for the next
@@ -789,7 +1282,10 @@ def cmd_worker(args: argparse.Namespace) -> int:
             pass
         _log(f"worker stopped pid={pid}")
 
-def _status_obj(root: Path) -> dict:
+def _status_obj(
+    root: Path, *, include_performance: bool = False, performance_limit: int = 200
+) -> dict:
+    now = _dt.datetime.now(_dt.timezone.utc)
     active = _active_workers(root)
     active_pids = {int(rec.get("pid") or 0) for rec in active}
     active_current = {
@@ -799,6 +1295,12 @@ def _status_obj(root: Path) -> dict:
     }
     workers: list[dict] = []
     for rec in active:
+        current_chunk = rec.get("current_chunk")
+        current_elapsed = (
+            _elapsed_since(current_chunk.get("started_at"), now)
+            if isinstance(current_chunk, dict)
+            else None
+        )
         workers.append(
             {
                 "running": True,
@@ -808,6 +1310,15 @@ def _status_obj(root: Path) -> dict:
                 "current_key": rec.get("current_key"),
                 "chunks_done": rec.get("chunks_done"),
                 "chunks_total": rec.get("chunks_total"),
+                "pages_done": rec.get("pages_done"),
+                "pages_total": rec.get("pages_total"),
+                "pages_per_min": rec.get("pages_per_min"),
+                "eta_seconds": rec.get("eta_seconds"),
+                "current_chunk": current_chunk if isinstance(current_chunk, dict) else None,
+                "current_chunk_elapsed_seconds": current_elapsed,
+                "last_chunk": rec.get("last_chunk"),
+                "measured_seconds": rec.get("measured_seconds"),
+                "measured_pages": rec.get("measured_pages"),
                 "last_error": rec.get("last_error"),
                 "started_at": rec.get("started_at"),
                 "updated_at": rec.get("updated_at"),
@@ -836,16 +1347,21 @@ def _status_obj(root: Path) -> dict:
             if not m:
                 continue
             key = str(m.get("attachment_key") or mp.stem)
+            pages_total = int(m.get("page_count") or 0)
+            chunk_pages = int((m.get("pipeline") or {}).get("chunk_pages") or 20)
             jobs[key] = {
                 "attachment_key": key,
                 "state": "queued",
                 "chunks_done": 0,
                 "chunks_total": len(
                     _chunk_ranges(
-                        int(m.get("page_count") or 0),
-                        int((m.get("pipeline") or {}).get("chunk_pages") or 20),
+                        pages_total,
+                        chunk_pages,
                     )
                 ),
+                "chunk_pages": chunk_pages,
+                "pages_done": 0,
+                "pages_total": pages_total,
                 "engine_version": m.get("engine_version"),
                 "source_size": m.get("source_size"),
                 "source_mtime_ns": m.get("source_mtime_ns"),
@@ -862,6 +1378,8 @@ def _status_obj(root: Path) -> dict:
             key = str(st.get("attachment_key") or jp.parent.name)
             rec = jobs.get(key, {"attachment_key": key})
             rec.update(st)
+            if "pages_done" not in st:
+                rec.pop("pages_done", None)
             jobs[key] = rec
     out_root = root / "out"
     if out_root.exists():
@@ -877,7 +1395,12 @@ def _status_obj(root: Path) -> dict:
         for om in out_root.glob("*.md"):
             key = om.stem
             if key not in jobs:
-                jobs[key] = {"attachment_key": key, "state": "done", "chunks_done": 0, "chunks_total": 0}
+                jobs[key] = {
+                    "attachment_key": key,
+                    "state": "done",
+                    "chunks_done": 0,
+                    "chunks_total": 0,
+                }
 
     counts = {"queued": 0, "running": 0, "done": 0, "error": 0}
     for rec in jobs.values():
@@ -901,20 +1424,119 @@ def _status_obj(root: Path) -> dict:
         if st not in counts:
             st = "running" if st in ("in_progress", "starting") else "queued"
             rec["state"] = st
+        try:
+            pt = int(rec.get("pages_total") or rec.get("page_count") or 0)
+        except (TypeError, ValueError):
+            pt = 0
+        if rec.get("pages_total") is None:
+            rec["pages_total"] = pt
+        if rec.get("pages_done") is None:
+            if st == "done":
+                rec["pages_done"] = pt
+            else:
+                try:
+                    chunks_done_n = int(rec.get("chunks_done") or 0)
+                    chunk_pages_n = int(rec.get("chunk_pages") or 20)
+                    rec["pages_done"] = min(pt, chunks_done_n * chunk_pages_n)
+                except (TypeError, ValueError):
+                    rec["pages_done"] = 0
+        current_chunk = rec.get("current_chunk")
+        if st == "running" and isinstance(current_chunk, dict):
+            rec["current_chunk_elapsed_seconds"] = _elapsed_since(
+                current_chunk.get("started_at"), now
+            )
         counts[st] += 1
     chunks_done = sum(int(j.get("chunks_done") or 0) for j in jobs.values())
     chunks_total = sum(int(j.get("chunks_total") or 0) for j in jobs.values())
-    return {
+    backlog_pages_done = 0
+    backlog_pages_total = 0
+    active_rates: list[float] = []
+    for rec in jobs.values():
+        if rec.get("state") not in ("queued", "running"):
+            continue
+        try:
+            total_pages = int(rec.get("pages_total") or rec.get("page_count") or 0)
+            done_pages = int(rec.get("pages_done") or 0)
+        except (TypeError, ValueError):
+            continue
+        backlog_pages_total += total_pages
+        backlog_pages_done += min(done_pages, total_pages) if total_pages else done_pages
+        if rec.get("state") == "running":
+            try:
+                rate = float(rec.get("pages_per_min") or 0)
+            except (TypeError, ValueError):
+                rate = 0.0
+            if rate > 0:
+                active_rates.append(rate)
+    remaining_pages = max(0, backlog_pages_total - backlog_pages_done)
+    combined_rate = sum(active_rates) if active_rates else 0.0
+    backlog_eta = (
+        remaining_pages / (combined_rate / 60.0) if combined_rate > 0 else None
+    )
+    result = {
         "root": str(root),
+        "generated_at": _now_iso(),
+        "gpu": _gpu_status(),
         "worker": worker,
         "workers": workers,
         "counts": counts,
         "chunks": {"done": chunks_done, "total": chunks_total},
+        "backlog": {
+            "pages_done": backlog_pages_done,
+            "pages_total": backlog_pages_total,
+            "pages_remaining": remaining_pages,
+            "throughput_pages_per_min": round(combined_rate, 3)
+            if combined_rate > 0
+            else None,
+            "eta_seconds": round(backlog_eta, 1) if backlog_eta is not None else None,
+        },
         "jobs": [jobs[k] for k in sorted(jobs)],
     }
+    if include_performance:
+        merged: list[dict] = []
+        seen: set[tuple] = set()
+        for rec in _read_performance_records(root):
+            sig = (rec.get("job"), rec.get("chunk"), rec.get("finished_at"))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            merged.append(rec)
+        for key, rec in jobs.items():
+            history = rec.get("chunk_history")
+            if not isinstance(history, list):
+                continue
+            job_key = str(rec.get("attachment_key") or key)
+            for item in history:
+                if not isinstance(item, dict):
+                    continue
+                perf_rec = _make_performance_record(job_key, item)
+                sig = (
+                    perf_rec.get("job"),
+                    perf_rec.get("chunk"),
+                    perf_rec.get("finished_at"),
+                )
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                merged.append(perf_rec)
+        merged.sort(key=lambda item: str(item.get("finished_at") or ""))
+        limit = max(1, int(performance_limit))
+        result["performance"] = {
+            "total_records": len(merged),
+            "records": merged[-limit:],
+        }
+    return result
 
 def cmd_status(args: argparse.Namespace) -> int:
-    print(json.dumps(_status_obj(Path(args.root)), ensure_ascii=False))
+    print(
+        json.dumps(
+            _status_obj(
+                Path(args.root),
+                include_performance=bool(getattr(args, "performance", False)),
+            ),
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 
@@ -1051,6 +1673,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.set_defaults(func=cmd_start)
     ss = sub.add_parser("status")
     ss.add_argument("--root", required=True)
+    ss.add_argument("--performance", action="store_true")
     ss.set_defaults(func=cmd_status)
     a = sub.add_parser("ack")
     a.add_argument("--root", required=True)

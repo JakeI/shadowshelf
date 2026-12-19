@@ -32,7 +32,7 @@ import unicodedata
 import zipfile
 from pathlib import Path
 
-from shadowshelf_docling_worker import PIPELINE_VERSION, clean_docling_markdown
+from shadowshelf_docling_worker import PIPELINE_VERSION, clean_docling_markdown, format_duration
 
 DEFAULT_ROOT_DIR = Path(
     os.environ.get("SHADOWSHELF_ROOT", "/mnt/d/val/note/shadowshelf")
@@ -94,7 +94,7 @@ def _default_config() -> dict:
             "python": "C:/Users/dm5635/shadowshelf/.venv/Scripts/python.exe",
             "script": "shadowshelf_remote.py",
             "device": "cuda",
-            "workers": 2,
+            "workers": 1,
             "priority": "below_normal",
             "threads": 8,
             "batch_size": 2,
@@ -299,7 +299,7 @@ def _resolve_runtime(args: argparse.Namespace) -> argparse.Namespace:
         _choose(None, "SHADOWSHELF_REMOTE_DEVICE", remote.get("device"), "cuda")
     )
     args.remote_workers = int(
-        _choose(None, "SHADOWSHELF_REMOTE_WORKERS", remote.get("workers"), 2)
+        _choose(None, "SHADOWSHELF_REMOTE_WORKERS", remote.get("workers"), 1)
     )
     args.remote_priority = str(
         _choose(
@@ -913,6 +913,30 @@ def _markdown_body(text: str) -> str:
             body = text[end + len("\n---\n") :]
             return body.lstrip("\n")
     return text
+
+
+def _reusable_output_path(
+    output_dir: Path, old: dict | None, output_path: Path
+) -> Path | None:
+    """Return an existing generated Markdown file reusable for a document.
+
+    Metadata changes can change the citekey/output_rel; the converted body still
+    lives at the previous output path and can be recomposed without re-running
+    Docling. Only the old generated path and the current expected path are
+    considered.
+    """
+    candidates: list[Path] = []
+    if old and old.get("output_rel"):
+        candidates.append(output_dir / str(old["output_rel"]))
+    if output_path not in candidates:
+        candidates.append(output_path)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
 
 
 def _engine_fingerprint(args: argparse.Namespace) -> str:
@@ -1871,15 +1895,20 @@ def cmd_update(args: argparse.Namespace) -> int:
                 continue
             assert source_path is not None
             size, mtime_ns = _source_fingerprint(source_path)
-            need_extract = (
-                args.force
-                or old is None
-                or old.get("status") != "ok"
-                or old.get("engine_version") != engine_version
-                or old.get("source_size") != size
-                or old.get("source_mtime_ns") != mtime_ns
-                or not output_path.exists()
+            can_reuse_source = (
+                not args.force
+                and old is not None
+                and old.get("status") == "ok"
+                and old.get("engine_version") == engine_version
+                and old.get("source_size") == size
+                and old.get("source_mtime_ns") == mtime_ns
             )
+            existing_output = (
+                _reusable_output_path(output_dir, old, output_path)
+                if can_reuse_source
+                else None
+            )
+            need_extract = not can_reuse_source or existing_output is None
             if need_extract:
                 extraction_plans.append(
                     {
@@ -1901,18 +1930,13 @@ def cmd_update(args: argparse.Namespace) -> int:
             )
             if need_compose:
                 body: str | None = None
-                candidates = []
-                old_rel = old.get("output_rel")
-                if old_rel:
-                    candidates.append(output_dir / old_rel)
-                candidates.append(output_path)
-                for cand in candidates:
-                    if cand.exists():
-                        try:
-                            body = _markdown_body(cand.read_text(encoding="utf-8"))
-                            break
-                        except OSError:
-                            pass
+                if existing_output is not None:
+                    try:
+                        body = _markdown_body(
+                            existing_output.read_text(encoding="utf-8")
+                        )
+                    except OSError:
+                        body = None
                 if body is None:
                     extraction_plans.append(
                         {
@@ -2467,9 +2491,17 @@ def _remote_json(
     raise RuntimeError(f"remote {subcommand} returned invalid JSON: {out[:300]}")
 
 
-def _remote_status_call(args: argparse.Namespace) -> dict:
+def _remote_status_call(
+    args: argparse.Namespace, *, performance: bool = False
+) -> dict:
+    extra = ["--performance"] if performance else None
     try:
-        return _remote_json(args, "status", timeout=max(10, min(args.remote_command_timeout, 30)))
+        return _remote_json(
+            args,
+            "status",
+            extra,
+            timeout=max(10, min(args.remote_command_timeout, 30)),
+        )
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -2524,7 +2556,7 @@ def _start_remote_worker(args: argparse.Namespace) -> dict:
         "start",
         [
             "--workers",
-            str(max(1, int(getattr(args, "remote_workers", 2)))),
+            str(max(1, int(getattr(args, "remote_workers", 1)))),
             "--priority",
             str(getattr(args, "remote_priority", "below_normal") or "below_normal"),
         ],
@@ -2665,15 +2697,20 @@ def cmd_push(args: argparse.Namespace) -> int:
             size, mtime_ns = _source_fingerprint(source_path)
             old = old_docs.get(att["attachment_key"])
             output_path = output_dir / att["output_rel"]
-            need_extract = (
-                args.force
-                or old is None
-                or old.get("status") != "ok"
-                or old.get("engine_version") != engine_version
-                or old.get("source_size") != size
-                or old.get("source_mtime_ns") != mtime_ns
-                or not output_path.exists()
+            can_reuse_source = (
+                not args.force
+                and old is not None
+                and old.get("status") == "ok"
+                and old.get("engine_version") == engine_version
+                and old.get("source_size") == size
+                and old.get("source_mtime_ns") == mtime_ns
             )
+            existing_output = (
+                _reusable_output_path(output_dir, old, output_path)
+                if can_reuse_source
+                else None
+            )
+            need_extract = not can_reuse_source or existing_output is None
             if not need_extract:
                 summary["skipped"] += 1
                 continue
@@ -3090,156 +3127,736 @@ def cmd_pull(args: argparse.Namespace) -> int:
         _release_lock(lock_fh)
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def _format_status_perf(perf: dict | None) -> str:
+    if not isinstance(perf, dict) or not perf:
+        return ""
+    parts: list[str] = []
+    pages = int(perf.get("pages") or 0)
+    elapsed = float(perf.get("elapsed") or 0)
+    if elapsed > 0:
+        rate = (pages / (elapsed / 60.0)) if pages else 0.0
+        parts.append(f"{pages}p in {format_duration(elapsed)} ({rate:.2f} p/min)")
+    conv_s = perf.get("convert_seconds")
+    post_s = perf.get("postprocess_seconds")
+    if conv_s is not None or post_s is not None:
+        parts.append(
+            f"doc={format_duration(conv_s or 0)} post={format_duration(post_s or 0)}"
+        )
+    stages = perf.get("stages") or {}
+    stage_items = sorted(
+        (
+            (str(k), float((v or {}).get("total_s") or 0))
+            for k, v in stages.items()
+            if isinstance(v, dict)
+            and k != "pipeline_total"
+            and float(v.get("total_s") or 0) > 0
+        ),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    if stage_items:
+        parts.append(
+            "stages "
+            + " ".join(f"{k}={format_duration(v)}" for k, v in stage_items[:5])
+        )
+    formula = perf.get("formula") or {}
+    formula_n = int(formula.get("formula_elements") or 0)
+    code_n = int(formula.get("code_elements") or 0)
+    elems = formula_n + code_n
+    if elems or formula.get("vlm_batches"):
+        seg = f"formula {elems} elem"
+        tokens = int(formula.get("vlm_tokens") or 0)
+        vsec = float(formula.get("vlm_seconds") or 0)
+        if tokens:
+            seg += f", {tokens} tok"
+        if vsec > 0:
+            seg += f" in {format_duration(vsec)}"
+            if tokens:
+                seg += f" ({tokens / vsec:.1f} tok/s)"
+        errors = int(formula.get("vlm_errors") or 0)
+        if errors:
+            seg += f", err={errors}"
+        stops = formula.get("vlm_stop_reasons") or {}
+        if stops:
+            seg += " stops=" + ",".join(f"{k}:{v}" for k, v in sorted(stops.items()))
+        parts.append(seg)
+    gpu = perf.get("gpu") or {}
+    if gpu:
+        try:
+            parts.append(
+                "vram "
+                f"reserved={float(gpu.get('reserved_mb') or 0) / 1024:.2f}GB "
+                f"peak={float(gpu.get('peak_reserved_mb') or 0) / 1024:.2f}"
+                f"/{float(gpu.get('total_mb') or 0) / 1024:.2f}GB"
+            )
+        except (TypeError, ValueError):
+            pass
+    memory = perf.get("memory") or {}
+    if memory.get("working_set_mb"):
+        parts.append(f"rss={float(memory['working_set_mb']) / 1024:.1f}GB")
+    return "; ".join(parts)
+
+
+def _format_status_chunk(chunk: dict | None, elapsed: float | None) -> str:
+    if not isinstance(chunk, dict):
+        return ""
+    number = chunk.get("number") or (int(chunk.get("index") or 0) + 1)
+    total = chunk.get("total")
+    first = chunk.get("first")
+    last = chunk.get("last")
+    text = f"chunk {number}/{total} p{first}-{last}"
+    if elapsed is not None:
+        text += f" {format_duration(elapsed)}"
+    return text
+
+
+def _status_use_color() -> bool:
+    setting = os.environ.get("SHADOWSHELF_COLOR", "auto").strip().lower()
+    if setting in ("always", "1", "true", "yes", "on"):
+        return True
+    if setting in ("never", "0", "false", "no", "off"):
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _status_bar(done: int, total: int, width: int = 20) -> str:
+    if total <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, float(done) / float(total)))
+    filled = int(round(ratio * width))
+    if filled == width and done < total:
+        filled = width - 1
+    elif filled == 0 and done > 0:
+        filled = 1
+    return "█" * filled + "░" * (width - filled)
+
+
+def _status_meta_value(value):
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except Exception:
+        return value
+
+
+def _status_simple_data(data: dict, *, remote_only: bool = False) -> dict:
+    local = data.get("local") or {}
+    remote = data.get("remote") or {}
+    reachable = bool(remote.get("reachable"))
+    counts = remote.get("counts") or {} if reachable else {}
+    chunks = remote.get("chunks") or {} if reachable else {}
+    backlog = remote.get("backlog") or {} if reachable else {}
+    workers = remote.get("workers") or [] if reachable else []
+    local_errors = len(local.get("errors") or [])
+    remote_errors = int(counts.get("error") or 0)
+    pages_done = int(backlog.get("pages_done") or 0)
+    pages_total = int(backlog.get("pages_total") or 0)
+    chunks_done = int(chunks.get("done") or 0)
+    chunks_total = int(chunks.get("total") or 0)
+    if pages_total > 0:
+        percent = round(100.0 * pages_done / pages_total, 2)
+    elif chunks_total > 0:
+        percent = round(100.0 * chunks_done / chunks_total, 2)
+    else:
+        percent = 100.0 if data.get("ready") else 0.0
+    simple: dict = {
+        "ready": bool(data.get("ready")),
+        "state": data.get("state"),
+    }
+    if not remote_only:
+        simple.update(
+            {
+                "local_documents": int((local.get("documents") or {}).get("ok") or 0),
+                "local_in_progress": len(local.get("in_progress") or []),
+                "local_errors": local_errors,
+            }
+        )
+    simple.update(
+        {
+            "remote_reachable": reachable,
+            "workers_running": len(workers),
+            "queued": int(counts.get("queued") or 0),
+            "running": int(counts.get("running") or 0),
+            "done_awaiting_pull": int(counts.get("done") or 0),
+            "errors": local_errors + remote_errors if not remote_only else remote_errors,
+            "chunks_done": chunks_done,
+            "chunks_total": chunks_total,
+            "pages_done": pages_done,
+            "pages_total": pages_total,
+            "pages_remaining": int(backlog.get("pages_remaining") or 0),
+            "progress_percent": percent,
+            "pages_per_min": backlog.get("throughput_pages_per_min"),
+            "eta_seconds": backlog.get("eta_seconds"),
+        }
+    )
+    if not reachable and remote.get("error"):
+        simple["error"] = remote.get("error")
+    return simple
+
+
+def _render_status_simple(data: dict, *, remote_only: bool = False) -> None:
+    simple = _status_simple_data(data, remote_only=remote_only)
+    for key, value in simple.items():
+        if value is None:
+            text = "-"
+        elif isinstance(value, bool):
+            text = "true" if value else "false"
+        elif key == "eta_seconds":
+            text = f"{value} ({format_duration(value)})"
+        else:
+            text = str(value)
+        print(f"{key}: {text}")
+
+
+def _status_top_stage(stages: dict | None) -> tuple[str, float] | None:
+    if not isinstance(stages, dict):
+        return None
+    items: list[tuple[str, float]] = []
+    for name, value in stages.items():
+        if name in ("pipeline_total",):
+            continue
+        if isinstance(value, dict):
+            value = value.get("total_s")
+        try:
+            seconds = float(value or 0)
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            items.append((str(name), seconds))
+    if not items:
+        return None
+    return max(items, key=lambda kv: kv[1])
+
+
+def _render_status_human(
+    data: dict, *, remote_only: bool = False, performance: bool = False
+) -> None:
+    color = _status_use_color()
+
+    def c(text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if color else text
+
+    def bold(s: str) -> str:
+        return c(s, "1")
+
+    def dim(s: str) -> str:
+        return c(s, "90")
+
+    def red(s: str) -> str:
+        return c(s, "31")
+
+    def green(s: str) -> str:
+        return c(s, "32")
+
+    def yellow(s: str) -> str:
+        return c(s, "33")
+
+    def cyan(s: str) -> str:
+        return c(s, "36")
+
+    def magenta(s: str) -> str:
+        return c(s, "35")
+
+    def row(label: str, value: str) -> None:
+        print(f"  {dim(label.ljust(11))} {value}")
+
+    def section(title: str, suffix: str = "") -> None:
+        text = bold(title)
+        if suffix:
+            text += "  " + dim(suffix)
+        print(text)
+
+    print(bold(cyan("shadowshelf status")) + "  " + dim(str(data.get("generated_at") or "")))
+    state = str(data.get("state") or "unknown")
+    state_style = {
+        "ready": (green, "✓"),
+        "running": (cyan, "◐"),
+        "queued": (yellow, "○"),
+        "ready_to_pull": (magenta, "⇣"),
+        "error": (red, "✗"),
+        "offline": (red, "✗"),
+        "uninitialized": (yellow, "○"),
+    }.get(state, (yellow, "●"))
+    style_fn, symbol = state_style
+    print(
+        f"{dim('state')}    {bold(style_fn(symbol + ' ' + state))}"
+        f"  ·  ready={'yes' if data.get('ready') else 'no'}"
+    )
+
+    local = data.get("local") or {}
+    if not remote_only:
+        print()
+        section("Local", str(local.get("state_dir") or ""))
+        if not local.get("initialized"):
+            row("State", yellow("○ not initialized (run `shadowshelf update` or `shadowshelf pull`)"))
+        else:
+            docs = local.get("documents") or {}
+            by_status = docs.get("by_status") or {}
+            doc_parts = [green(f"✓ {int(docs.get('ok') or 0)} ok")]
+            doc_parts.append(f"{int(docs.get('indexed_pages') or 0)} pages indexed")
+            extra_statuses = [
+                (str(k), int(v))
+                for k, v in sorted(by_status.items())
+                if k != "ok" and int(v or 0) > 0
+            ]
+            for name, count in extra_statuses:
+                if name == "error":
+                    doc_parts.append(red(f"✗ {count} errors"))
+                elif name == "in_progress":
+                    doc_parts.append(yellow(f"◐ {count} in progress"))
+                else:
+                    doc_parts.append(f"{count} {name}")
+            row("Documents", "  ·  ".join(doc_parts))
+            if local.get("last_finished"):
+                row("Finished", str(local.get("last_finished")))
+            if local.get("last_pull_finished"):
+                row("Pulled", str(local.get("last_pull_finished")))
+            if local.get("engine_version"):
+                row("Engine", str(local.get("engine_version")))
+            for meta_key, label in (
+                ("last_summary", "Last update"),
+                ("last_push", "Last push"),
+                ("last_pull", "Last pull"),
+            ):
+                meta_val = local.get(meta_key)
+                if meta_val is not None:
+                    if isinstance(meta_val, (dict, list)):
+                        meta_text = json.dumps(meta_val, ensure_ascii=False, sort_keys=True)
+                    else:
+                        meta_text = str(meta_val)
+                    row(label, meta_text)
+            active_local = local.get("in_progress") or []
+            if active_local:
+                row("In progress", yellow(str(len(active_local))))
+                for item in active_local[:10]:
+                    row(
+                        "",
+                        f"{item.get('attachment_key')}: "
+                        f"{item.get('chunks_done')}/{item.get('chunks_total')} chunks "
+                        f"({item.get('output_rel')})",
+                    )
+            errors_local = local.get("errors") or []
+            if errors_local:
+                row("Errors", red(str(len(errors_local))))
+                for item in errors_local[:10]:
+                    err = str(item.get("error") or "").splitlines()
+                    row("", red(f"✗ {item.get('attachment_key')}: {err[0] if err else 'error'}"))
+                if len(errors_local) > 10:
+                    row("", dim(f"… {len(errors_local) - 10} more"))
+            cache = local.get("chunk_cache") or {}
+            cache_docs = int(cache.get("documents") or 0)
+            if cache_docs:
+                cache_mb = float(cache.get("bytes") or 0) / (1024 * 1024)
+                row("Chunk cache", f"{cache_docs} doc(s), {cache_mb:.1f} MiB {dim('(transient)')}")
+            else:
+                row("Chunk cache", dim("empty"))
+            out_parts = [f"{int(local.get('markdown_files') or 0)} markdown files"]
+            if local.get("library_bib_bytes") is not None:
+                out_parts.append(
+                    f"library.bib {float(local.get('library_bib_bytes') or 0) / 1024:.1f} KiB"
+                )
+            if local.get("index_tsv_bytes") is not None:
+                out_parts.append(
+                    f"index.tsv {float(local.get('index_tsv_bytes') or 0) / 1024:.1f} KiB"
+                )
+            row("Output", "  ·  ".join(out_parts))
+
+    remote = data.get("remote") or {}
+    host = (remote.get("config") or {}).get("host") or "remote"
+    root = (remote.get("config") or {}).get("root") or ""
+    print()
+    section("Remote", f"{host}  {root}")
+    if not remote.get("reachable"):
+        row("Status", red(f"✗ unreachable: {remote.get('error') or 'unknown error'}"))
+        return
+
+    gpu = remote.get("gpu")
+    if isinstance(gpu, dict):
+        gpu_parts: list[str] = []
+        if gpu.get("name"):
+            gpu_parts.append(bold(str(gpu.get("name"))))
+        if gpu.get("memory_total_mb") is not None:
+            used = float(gpu.get("memory_used_mb") or 0)
+            total_mem = float(gpu.get("memory_total_mb") or 0)
+            pct = (100.0 * used / total_mem) if total_mem > 0 else 0.0
+            vram_bar = _status_bar(int(round(pct)), 100, 12)
+            gpu_parts.append(
+                f"VRAM {vram_bar} {used / 1024:.1f}/{total_mem / 1024:.1f} GiB ({pct:.0f}%)"
+            )
+        if gpu.get("utilization_gpu_pct") is not None:
+            gpu_parts.append(cyan(f"compute {float(gpu['utilization_gpu_pct']):.0f}%"))
+        if gpu.get("utilization_memory_pct") is not None:
+            gpu_parts.append(f"mem {float(gpu['utilization_memory_pct']):.0f}%")
+        if gpu.get("temperature_c") is not None:
+            gpu_parts.append(f"{float(gpu['temperature_c']):.0f}°C")
+        if gpu.get("power_w") is not None:
+            gpu_parts.append(f"{float(gpu['power_w']):.0f} W")
+        if gpu_parts:
+            row("GPU", "  ·  ".join(gpu_parts))
+    else:
+        row("GPU", dim("unavailable"))
+
+    workers = remote.get("workers") or []
+    if workers:
+        row("Workers", green(f"● {len(workers)} running"))
+        for rw in workers[:12]:
+            parts = [bold(f"● pid {rw.get('pid')}"), str(rw.get("state") or "running")]
+            if rw.get("priority"):
+                parts.append(dim(f"priority={rw.get('priority')}"))
+            if rw.get("current_key"):
+                parts.append(bold(f"job {rw.get('current_key')}"))
+            else:
+                parts.append(dim("idle"))
+            if rw.get("chunks_total"):
+                parts.append(f"chunks {rw.get('chunks_done', 0)}/{rw.get('chunks_total')}")
+            if rw.get("pages_total"):
+                parts.append(f"pages {rw.get('pages_done', 0)}/{rw.get('pages_total')}")
+            if rw.get("pages_per_min"):
+                parts.append(f"{float(rw['pages_per_min']):.2f} p/min")
+            if rw.get("eta_seconds") is not None:
+                parts.append(f"ETA {format_duration(rw.get('eta_seconds'))}")
+            chunk_text = _format_status_chunk(
+                rw.get("current_chunk"), rw.get("current_chunk_elapsed_seconds")
+            )
+            if chunk_text:
+                parts.append(cyan(chunk_text))
+            print("    " + "  ·  ".join(parts))
+    else:
+        row("Workers", dim("○ 0 running"))
+
+    counts = remote.get("counts") or {}
+    queue_parts = [
+        yellow(f"○ {int(counts.get('queued') or 0)} queued"),
+        cyan(f"◐ {int(counts.get('running') or 0)} running"),
+        magenta(f"⇣ {int(counts.get('done') or 0)} ready to pull"),
+    ]
+    if int(counts.get("error") or 0):
+        queue_parts.append(red(f"✗ {int(counts.get('error') or 0)} errors"))
+    else:
+        queue_parts.append(dim("✓ 0 errors"))
+    row("Queue", "  ·  ".join(queue_parts))
+
+    backlog = remote.get("backlog") or {}
+    bdone = int(backlog.get("pages_done") or 0)
+    btotal = int(backlog.get("pages_total") or 0)
+    if btotal > 0:
+        bpct = 100.0 * bdone / btotal
+        row(
+            "Backlog",
+            f"{_status_bar(bdone, btotal, 24)} {bdone}/{btotal} pages ({bpct:.1f}%)"
+            f"  ·  {int(backlog.get('pages_remaining') or 0)} remaining",
+        )
+        rate = backlog.get("throughput_pages_per_min")
+        eta_parts: list[str] = []
+        if rate:
+            eta_parts.append(f"{float(rate):.2f} pages/min")
+        if backlog.get("eta_seconds") is not None:
+            eta_parts.append(f"ETA {bold(format_duration(backlog.get('eta_seconds')))}")
+        if eta_parts:
+            row("", "  ·  ".join(eta_parts))
+
+    jobs = remote.get("jobs") or []
+    active = sorted(
+        (j for j in jobs if str(j.get("state")) in ("running", "queued")),
+        key=lambda j: (
+            0 if str(j.get("state")) == "running" else 1,
+            str(j.get("queued_at") or ""),
+            str(j.get("attachment_key") or ""),
+        ),
+    )
+    if active:
+        print()
+        section("Active jobs")
+        shown = active[:8]
+        for job in shown:
+            if job.get("state") == "running":
+                chunks_done = int(job.get("chunks_done") or 0)
+                chunks_total = int(job.get("chunks_total") or 0)
+                detail = [f"{chunks_done}/{chunks_total} chunks"]
+                if job.get("pages_total"):
+                    pdone = int(job.get("pages_done") or 0)
+                    ptotal = int(job.get("pages_total") or 0)
+                    pct = 100.0 * pdone / ptotal if ptotal > 0 else 0.0
+                    detail.append(
+                        f"{_status_bar(pdone, ptotal, 14)} {pdone}/{ptotal} pages ({pct:.1f}%)"
+                    )
+                if job.get("pages_per_min"):
+                    detail.append(f"{float(job['pages_per_min']):.2f} p/min")
+                if job.get("eta_seconds") is not None:
+                    detail.append(f"ETA {format_duration(job.get('eta_seconds'))}")
+                print(
+                    f"  {cyan('●')} {bold(str(job.get('attachment_key')))}  "
+                    f"{cyan('running')}  " + "  ·  ".join(detail)
+                )
+                current_text = _format_status_chunk(
+                    job.get("current_chunk"), job.get("current_chunk_elapsed_seconds")
+                )
+                if current_text:
+                    print(f"      {dim('current')} {current_text}")
+                if job.get("last_chunk"):
+                    perf_text = _format_status_perf(job.get("last_chunk"))
+                    if perf_text:
+                        print(f"      {dim('last')}  {perf_text}")
+            else:
+                queued_parts = [f"{int(job.get('chunks_total') or 0)} chunks"]
+                if job.get("pages_total"):
+                    queued_parts.append(f"{int(job.get('pages_total') or 0)} pages")
+                print(
+                    f"  {yellow('○')} {bold(str(job.get('attachment_key')))}  "
+                    f"{yellow('queued')}  " + "  ·  ".join(queued_parts)
+                )
+        if len(active) > len(shown):
+            print(f"  {dim(f'… {len(active) - len(shown)} more')}")
+
+    done_jobs = [j for j in jobs if str(j.get("state")) == "done"]
+    if done_jobs:
+        keys = ", ".join(str(j.get("attachment_key")) for j in done_jobs[:10])
+        if len(done_jobs) > 10:
+            keys += f", … (+{len(done_jobs) - 10})"
+        row("Ready", magenta(f"⇣ {len(done_jobs)} awaiting pull: {keys}"))
+
+    remote_errors = [j for j in jobs if str(j.get("state")) == "error"]
+    if remote_errors:
+        row("Errors", red(str(len(remote_errors))))
+        for job in remote_errors[:10]:
+            err = str(job.get("error") or "").splitlines()
+            row("", red(f"✗ {job.get('attachment_key')}: {err[0] if err else 'error'}"))
+        if len(remote_errors) > 10:
+            row("", dim(f"… {len(remote_errors) - 10} more"))
+
+    if performance:
+        perf_data = remote.get("performance") or {}
+        records = perf_data.get("records") or []
+        total_records = int(perf_data.get("total_records") or len(records))
+        print()
+        section("Performance history", f"{len(records)} shown / {total_records} recorded")
+        if not records:
+            row("History", dim("no completed chunks recorded yet"))
+        else:
+            print(
+                "    "
+                + dim(
+                    f"{'finished':12}  {'job':8}  {'chunk':6}  {'pages':>5}  "
+                    f"{'time':>8}  {'rate':>9}  {'top stage':<24}  {'formula':<26}  {'vram peak':>10}"
+                )
+            )
+            for rec in records[-25:]:
+                ts = str(rec.get("finished_at") or "")
+                if len(ts) >= 19:
+                    ts = ts[5:19].replace("T", " ")
+                try:
+                    seconds = float(rec.get("seconds") or 0)
+                    rate = float(rec.get("pages_per_min") or 0)
+                except (TypeError, ValueError):
+                    seconds = 0.0
+                    rate = 0.0
+                top = _status_top_stage(rec.get("stages"))
+                top_text = f"{top[0]} {format_duration(top[1])}" if top else "-"
+                formula = rec.get("formula") or {}
+                elems = int(formula.get("elements") or 0)
+                tokens = int(formula.get("vlm_tokens") or 0)
+                tps = formula.get("tokens_per_s")
+                if elems or tokens:
+                    formula_text = f"{elems}el {tokens}tok"
+                    if tps:
+                        formula_text += f" {float(tps):.1f}/s"
+                else:
+                    formula_text = "-"
+                gpu = rec.get("gpu") or {}
+                try:
+                    peak_mb = float(
+                        gpu.get("peak_reserved_mb")
+                        or gpu.get("reserved_mb")
+                        or 0
+                    )
+                    total_mb = float(gpu.get("total_mb") or 0)
+                    vram_text = (
+                        f"{peak_mb / 1024:.1f}/{total_mb / 1024:.1f}G"
+                        if total_mb
+                        else f"{peak_mb / 1024:.1f}G"
+                    )
+                except (TypeError, ValueError):
+                    vram_text = "-"
+                chunk_text = f"{rec.get('chunk')}/{rec.get('chunk_total')}"
+                print(
+                    "    "
+                    f"{ts:12}  {str(rec.get('job') or ''):8}  {chunk_text:6}  "
+                    f"{str(rec.get('pages') or 0):>5}  "
+                    f"{format_duration(seconds):>8}  {rate:>7.2f}/m  "
+                    f"{top_text[:24]:<24}  {formula_text[:26]:<26}  {vram_text:>10}"
+                )
+
+
+def _collect_status_data(args: argparse.Namespace) -> dict:
     _resolve_runtime(args)
     state_dir = Path(args.state_dir).expanduser()
     output_dir = Path(args.output_dir).expanduser()
     db_path = state_dir / "state.sqlite"
-    print(f"config:     {args.config_path or '(defaults)'}")
-    print(f"state_dir:  {state_dir}")
-    print(f"output_dir: {output_dir}")
-    if not db_path.exists():
-        print("local state database: not initialized (run `shadowshelf update` or `shadowshelf pull`)")
-    else:
+    local: dict = {
+        "initialized": db_path.exists(),
+        "config_path": args.config_path or None,
+        "state_dir": str(state_dir),
+        "output_dir": str(output_dir),
+        "engine_version": None,
+        "last_finished": None,
+        "last_pull_finished": None,
+        "last_summary": None,
+        "last_push": None,
+        "last_pull": None,
+        "documents": {"by_status": {}, "ok": 0, "indexed_pages": 0},
+        "in_progress": [],
+        "errors": [],
+        "chunk_cache": {"documents": 0, "bytes": 0},
+        "markdown_files": 0,
+        "library_bib_bytes": None,
+        "index_tsv_bytes": None,
+    }
+    if db_path.exists():
         con = sqlite3.connect(str(db_path))
         con.row_factory = sqlite3.Row
-        meta = {r["key"]: r["value"] for r in con.execute("SELECT key,value FROM meta")}
-        print(f"last_finished: {meta.get('last_finished', 'never')}")
-        if meta.get("last_pull_finished"):
-            print(f"last_pull_finished: {meta.get('last_pull_finished')}")
-        print(f"engine_version: {meta.get('engine_version', '?')}")
-        if meta.get("last_summary"):
-            print(f"last_summary: {meta['last_summary']}")
-        if meta.get("last_push"):
-            print(f"last_push: {meta['last_push']}")
-        if meta.get("last_pull"):
-            print(f"last_pull: {meta['last_pull']}")
-        counts = con.execute(
-            "SELECT status, COUNT(*) AS n FROM docs GROUP BY status ORDER BY status"
-        ).fetchall()
-        print("documents:")
-        for row in counts:
-            print(f"  {row['status']}: {row['n']}")
-        total_pages = con.execute(
-            "SELECT COALESCE(SUM(page_count),0) FROM docs WHERE status='ok'"
-        ).fetchone()[0]
-        print(f"  indexed_pages: {total_pages}")
-        active = con.execute(
-            "SELECT attachment_key, output_rel, chunks_done, chunks_total "
-            "FROM docs WHERE status='in_progress' ORDER BY updated_at DESC LIMIT 10"
-        ).fetchall()
-        if active:
-            print("in progress:")
-            for row in active:
-                print(
-                    f"  {row['attachment_key']}: {row['chunks_done']}/{row['chunks_total']} "
-                    f"chunks ({row['output_rel']})"
-                )
-        chunk_dir = state_dir / "chunks"
-        if chunk_dir.exists():
-            chunk_dirs = [d for d in chunk_dir.iterdir() if d.is_dir()]
-            if chunk_dirs:
-                chunk_bytes = sum(
-                    p.stat().st_size
-                    for d in chunk_dirs
-                    for p in d.glob("*")
-                    if p.is_file()
-                )
-                print(
-                    f"chunk_cache: {len(chunk_dirs)} doc(s), {chunk_bytes / (1024*1024):.1f} MiB "
-                    "(transient; removed after assembly)"
-                )
-        errors = con.execute(
-            "SELECT attachment_key, error FROM docs WHERE status='error' ORDER BY attachment_key"
-        ).fetchall()
-        if errors:
-            print(f"errors ({len(errors)}):")
-            for row in errors[:20]:
-                err = (row["error"] or "").splitlines()[0]
-                print(f"  {row['attachment_key']}: {err}")
-            if len(errors) > 20:
-                print(f"  ... {len(errors) - 20} more")
-        out_sub = output_dir / args.output_subdir
-        md_files = list(out_sub.glob("*.md")) if out_sub.exists() else []
-        print(f"markdown_files: {len(md_files)}")
-        bib = output_dir / "library.bib"
-        if bib.exists():
-            print(f"library.bib: {bib.stat().st_size} bytes")
-        idx = output_dir / "index.tsv"
-        if idx.exists():
-            print(f"index.tsv: {idx.stat().st_size} bytes")
-        con.close()
-    print(
-        f"remote:     {args.remote_host} ({args.remote_root}) "
-        f"python={args.remote_python} workers={args.remote_workers} "
-        f"priority={args.remote_priority}"
-    )
-    remote_status = _remote_status_call(args)
-    if "error" in remote_status:
-        print(f"remote status: unreachable ({remote_status['error']})")
-    else:
-        worker = remote_status.get("worker") or {}
-        remote_workers = remote_status.get("workers") or []
-        counts = remote_status.get("counts") or {}
-        chunks = remote_status.get("chunks") or {}
-        if remote_workers:
-            print(f"remote workers: {len(remote_workers)} running")
-            for rw in remote_workers[:12]:
-                extra = ""
-                if rw.get("current_key"):
-                    extra = (
-                        f" current={rw.get('current_key')} "
-                        f"{rw.get('chunks_done', 0)}/{rw.get('chunks_total', 0)}"
-                    )
-                print(
-                    f"  pid={rw.get('pid')} state={rw.get('state')} "
-                    f"priority={rw.get('priority') or '?'}{extra}"
-                )
-            if len(remote_workers) > 12:
-                print(f"  ... {len(remote_workers) - 12} more")
-        elif worker.get("running"):
-            print(
-                f"remote workers: running pid={worker.get('pid')} "
-                f"state={worker.get('state')}"
-            )
-        else:
-            print("remote workers: stopped")
-        if worker.get("last_error"):
-            print(f"remote worker last_error: {str(worker.get('last_error')).splitlines()[0]}")
-        print(
-            "remote jobs:  "
-            f"queued={counts.get('queued', 0)} running={counts.get('running', 0)} "
-            f"done={counts.get('done', 0)} error={counts.get('error', 0)} "
-            f"chunks={chunks.get('done', 0)}/{chunks.get('total', 0)}"
+        try:
+            meta = {r["key"]: r["value"] for r in con.execute("SELECT key,value FROM meta")}
+            local["engine_version"] = meta.get("engine_version")
+            local["last_finished"] = meta.get("last_finished")
+            local["last_pull_finished"] = meta.get("last_pull_finished")
+            for key in ("last_summary", "last_push", "last_pull"):
+                local[key] = _status_meta_value(meta.get(key))
+            by_status = {
+                str(row["status"]): int(row["n"])
+                for row in con.execute(
+                    "SELECT status, COUNT(*) AS n FROM docs GROUP BY status ORDER BY status"
+                ).fetchall()
+            }
+            total_pages = con.execute(
+                "SELECT COALESCE(SUM(page_count),0) FROM docs WHERE status='ok'"
+            ).fetchone()[0]
+            local["documents"] = {
+                "by_status": by_status,
+                "ok": by_status.get("ok", 0),
+                "indexed_pages": int(total_pages or 0),
+            }
+            local["in_progress"] = [
+                {
+                    "attachment_key": row["attachment_key"],
+                    "output_rel": row["output_rel"],
+                    "chunks_done": row["chunks_done"],
+                    "chunks_total": row["chunks_total"],
+                }
+                for row in con.execute(
+                    "SELECT attachment_key, output_rel, chunks_done, chunks_total "
+                    "FROM docs WHERE status='in_progress' ORDER BY updated_at DESC LIMIT 10"
+                ).fetchall()
+            ]
+            local["errors"] = [
+                {
+                    "attachment_key": row["attachment_key"],
+                    "error": row["error"],
+                }
+                for row in con.execute(
+                    "SELECT attachment_key, error FROM docs WHERE status='error' "
+                    "ORDER BY attachment_key"
+                ).fetchall()
+            ]
+        finally:
+            con.close()
+    chunk_dir = state_dir / "chunks"
+    if chunk_dir.exists():
+        chunk_dirs = [d for d in chunk_dir.iterdir() if d.is_dir()]
+        chunk_bytes = sum(
+            p.stat().st_size for d in chunk_dirs for p in d.glob("*") if p.is_file()
         )
-        jobs = remote_status.get("jobs") or []
-        active = [j for j in jobs if str(j.get("state")) in ("running", "queued")]
-        if active:
-            shown = active[:10]
-            print("remote active:")
-            for j in shown:
-                state_j = j.get("state")
-                if state_j == "running":
-                    extra = f"{j.get('chunks_done', 0)}/{j.get('chunks_total', 0)} chunks"
-                else:
-                    extra = f"queued ({j.get('chunks_total', 0)} chunks)"
-                print(f"  {j.get('attachment_key')}: {state_j} {extra}")
-            if len(active) > len(shown):
-                print(f"  ... {len(active) - len(shown)} more")
-        done = [j for j in jobs if str(j.get("state")) == "done"]
-        if done:
-            keys = ", ".join(str(j.get("attachment_key")) for j in done[:10])
-            if len(done) > 10:
-                keys += f", ... (+{len(done) - 10})"
-            print(f"remote done awaiting pull: {len(done)} ({keys})")
-        remote_errors = [j for j in jobs if str(j.get("state")) == "error"]
-        if remote_errors:
-            print(f"remote errors ({len(remote_errors)}):")
-            for j in remote_errors[:10]:
-                err = str(j.get("error") or "").splitlines()
-                print(f"  {j.get('attachment_key')}: {err[0] if err else 'error'}")
-            if len(remote_errors) > 10:
-                print(f"  ... {len(remote_errors) - 10} more")
+        local["chunk_cache"] = {
+            "documents": len(chunk_dirs),
+            "bytes": chunk_bytes,
+        }
+    out_sub = output_dir / args.output_subdir
+    md_files = list(out_sub.glob("*.md")) if out_sub.exists() else []
+    local["markdown_files"] = len(md_files)
+    bib = output_dir / "library.bib"
+    if bib.exists():
+        local["library_bib_bytes"] = bib.stat().st_size
+    idx = output_dir / "index.tsv"
+    if idx.exists():
+        local["index_tsv_bytes"] = idx.stat().st_size
+
+    remote_status = _remote_status_call(
+        args, performance=bool(getattr(args, "performance", False))
+    )
+    remote = dict(remote_status)
+    remote["config"] = {
+        "host": args.remote_host,
+        "root": args.remote_root,
+        "python": args.remote_python,
+        "workers": args.remote_workers,
+        "priority": args.remote_priority,
+        "device": args.remote_device,
+    }
+    remote["reachable"] = "error" not in remote_status
+
+    local_errors = len(local["errors"])
+    local_active = len(local["in_progress"])
+    if remote["reachable"]:
+        rcounts = remote.get("counts") or {}
+        rqueued = int(rcounts.get("queued") or 0)
+        rrunning = int(rcounts.get("running") or 0)
+        rdone = int(rcounts.get("done") or 0)
+        rerrors = int(rcounts.get("error") or 0)
+    else:
+        rqueued = rrunning = rdone = rerrors = 0
+    if local_errors or (remote["reachable"] and rerrors):
+        state = "error"
+    elif local_active or (remote["reachable"] and rrunning):
+        state = "running"
+    elif remote["reachable"] and rqueued:
+        state = "queued"
+    elif remote["reachable"] and rdone:
+        state = "ready_to_pull"
+    elif not remote["reachable"]:
+        state = "offline"
+    elif not local["initialized"]:
+        state = "uninitialized"
+    else:
+        state = "ready"
+    return {
+        "schema": "shadowshelf-status-v1",
+        "generated_at": _now_iso(),
+        "ready": state == "ready",
+        "state": state,
+        "local": local,
+        "remote": remote,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    data = _collect_status_data(args)
+    remote_only = bool(getattr(args, "remote", False))
+    as_json = bool(getattr(args, "json", False))
+    simple = bool(getattr(args, "simple", False))
+    performance = bool(getattr(args, "performance", False))
+    if simple:
+        if as_json:
+            payload = _status_simple_data(data, remote_only=remote_only)
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            _render_status_simple(data, remote_only=remote_only)
+        return 0
+    if as_json:
+        if remote_only:
+            payload = {
+                "schema": data["schema"],
+                "generated_at": data["generated_at"],
+                "ready": data["ready"],
+                "state": data["state"],
+                "remote": data["remote"],
+            }
+        else:
+            payload = data
+        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    _render_status_human(data, remote_only=remote_only, performance=performance)
     return 0
 
 
@@ -3385,6 +4002,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", help="show local mirror and remote server status")
     _add_path_args(st, zotero=False)
+    st.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON",
+    )
+    st.add_argument(
+        "--simple",
+        action="store_true",
+        help="show minimal grep-friendly status (combine with --json for minimal JSON)",
+    )
+    st.add_argument(
+        "--remote",
+        action="store_true",
+        help="show only the remote conversion section",
+    )
+    st.add_argument(
+        "--performance",
+        action="store_true",
+        help="include remote per-chunk performance history (implies remote query with --performance)",
+    )
     st.set_defaults(func=cmd_status)
 
     doc = sub.add_parser("doctor", help="check local dependencies and paths")
