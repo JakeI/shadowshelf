@@ -37,6 +37,11 @@ import shadowshelf_docling_worker as dw
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _DEFAULT_PRIORITY = 10
 _DEFAULT_SINGLE_PRIORITY = 100
+# GPU telemetry is only supplementary status information. Sampling it with
+# nvidia-smi can take seconds on a busy Windows GPU, so cache it briefly and
+# serve the last known sample if the command times out.
+_GPU_CACHE_TTL_SECONDS = 10.0
+_GPU_COMMAND_TIMEOUT_SECONDS = 2.0
 
 
 def _manifest_priority(manifest: dict) -> int:
@@ -104,8 +109,24 @@ def _optional_float(value) -> float | None:
         return None
 
 
-def _gpu_status() -> dict | None:
-    """Query nvidia-smi for live GPU memory/utilisation telemetry."""
+def _gpu_status(root: Path | None = None) -> dict | None:
+    """Query nvidia-smi for live GPU memory/utilisation telemetry.
+
+    When ``root`` is given the result is cached under logs/gpu-status.json for
+    a short TTL and reused as a fallback if nvidia-smi is slow/unavailable.
+    """
+    cache_path = (root / "logs" / "gpu-status.json") if root is not None else None
+    cached_gpu: dict | None = None
+    if cache_path is not None:
+        try:
+            cached = _read_json(cache_path)
+            if cached and isinstance(cached.get("gpu"), dict):
+                cached_gpu = cached["gpu"]
+                saved_at = float(cached.get("saved_at_epoch") or 0.0)
+                if time.time() - saved_at <= _GPU_CACHE_TTL_SECONDS:
+                    return dict(cached_gpu)
+        except Exception:
+            cached_gpu = None
     fields = (
         "name",
         "memory.total",
@@ -124,7 +145,7 @@ def _gpu_status() -> dict | None:
     kwargs: dict = {
         "capture_output": True,
         "text": True,
-        "timeout": 5,
+        "timeout": _GPU_COMMAND_TIMEOUT_SECONDS,
         "check": False,
     }
     if os.name == "nt":
@@ -132,24 +153,24 @@ def _gpu_status() -> dict | None:
     try:
         proc = subprocess.run(cmd, **kwargs)
     except Exception:
-        return None
+        return dict(cached_gpu) if cached_gpu is not None else None
     if getattr(proc, "returncode", 1) != 0:
-        return None
+        return dict(cached_gpu) if cached_gpu is not None else None
     lines = [
         line.strip()
         for line in str(getattr(proc, "stdout", "") or "").splitlines()
         if line.strip()
     ]
     if not lines:
-        return None
+        return dict(cached_gpu) if cached_gpu is not None else None
     parts = [p.strip() for p in lines[0].split(",")]
     if len(parts) < len(fields):
-        return None
+        return dict(cached_gpu) if cached_gpu is not None else None
     def _rounded(value):
         number = _optional_float(value)
         return round(number, 1) if number is not None else None
 
-    return {
+    gpu = {
         "name": parts[0],
         "memory_total_mb": _rounded(parts[1]),
         "memory_used_mb": _rounded(parts[2]),
@@ -159,6 +180,15 @@ def _gpu_status() -> dict | None:
         "temperature_c": _rounded(parts[6]),
         "power_w": _rounded(parts[7]),
     }
+    if cache_path is not None:
+        try:
+            _atomic_write_json(
+                cache_path,
+                {"saved_at_epoch": time.time(), "gpu": gpu},
+            )
+        except Exception:
+            pass
+    return gpu
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1756,11 +1786,16 @@ def _status_obj(
         counts[st] += 1
     chunks_done = sum(int(j.get("chunks_done") or 0) for j in jobs.values())
     chunks_total = sum(int(j.get("chunks_total") or 0) for j in jobs.values())
+    # Progress bar covers every job currently in the pipeline: queued,
+    # running, and completed-but-not-yet-pulled. A completed job stays in the
+    # denominator (with all its pages counted done) until pull/ack removes it,
+    # so progress is monotonic between pushes/pulls.
     backlog_pages_done = 0
     backlog_pages_total = 0
     active_rates: list[float] = []
     for rec in jobs.values():
-        if rec.get("state") not in ("queued", "running"):
+        state = rec.get("state")
+        if state not in ("queued", "running", "done"):
             continue
         try:
             total_pages = int(rec.get("pages_total") or rec.get("page_count") or 0)
@@ -1768,8 +1803,11 @@ def _status_obj(
         except (TypeError, ValueError):
             continue
         backlog_pages_total += total_pages
-        backlog_pages_done += min(done_pages, total_pages) if total_pages else done_pages
-        if rec.get("state") == "running":
+        if state == "done":
+            backlog_pages_done += total_pages
+        else:
+            backlog_pages_done += min(done_pages, total_pages) if total_pages else done_pages
+        if state == "running":
             try:
                 rate = float(rec.get("pages_per_min") or 0)
             except (TypeError, ValueError):
@@ -1784,7 +1822,7 @@ def _status_obj(
     result = {
         "root": str(root),
         "generated_at": _now_iso(),
-        "gpu": _gpu_status(),
+        "gpu": _gpu_status(root),
         "worker": worker,
         "workers": workers,
         "counts": counts,
@@ -1833,6 +1871,11 @@ def _status_obj(
             "total_records": len(merged),
             "records": merged[-limit:],
         }
+    else:
+        # chunk_history can be large for long jobs and is only needed for the
+        # optional performance view; keep regular status payloads small/fast.
+        for rec in jobs.values():
+            rec.pop("chunk_history", None)
     return result
 
 def cmd_status(args: argparse.Namespace) -> int:

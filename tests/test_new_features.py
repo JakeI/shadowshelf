@@ -624,12 +624,15 @@ class SingleCommandTests(unittest.TestCase):
                 "queued_at": "2026-01-01T00:00:00+00:00",
             }
             with mock.patch.object(
-                shadowshelf, "_remote_json", return_value={"jobs": [rjob]}
+                shadowshelf,
+                "_remote_json",
+                return_value={"jobs": [rjob], "generated_at": "2026-12-21T10:00:00+00:00"},
             ):
                 rc, out = capture_stdout(lambda: shadowshelf.cmd_single_status(sargs))
             self.assertEqual(rc, 0)
             payload = json.loads(out)
             self.assertEqual(payload["schema"], "shadowshelf-single-status-v1")
+            self.assertEqual(payload["server_time"], "2026-12-21T10:00:00+00:00")
             self.assertEqual(payload["summary"]["running"], 1)
             job = payload["jobs"][0]
             self.assertEqual(job["attachment_key"], key)
@@ -640,13 +643,16 @@ class SingleCommandTests(unittest.TestCase):
                 ["single", "status", "--config", str(cfg)]
             )
             with mock.patch.object(
-                shadowshelf, "_remote_json", return_value={"jobs": [rjob]}
+                shadowshelf,
+                "_remote_json",
+                return_value={"jobs": [rjob], "generated_at": "2026-12-21T10:00:00+00:00"},
             ):
                 rc, out = capture_stdout(lambda: shadowshelf.cmd_single_status(hargs))
             self.assertEqual(rc, 0)
             self.assertIn("◐", out)
             self.assertIn("paper.pdf", out)
             self.assertIn(str(pdf.parent / "paper.md"), out)
+            self.assertIn("server 2026-12-21T10:00:00+00:00", out)
 
     def test_regular_pull_skips_single_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -701,6 +707,185 @@ class SingleCommandTests(unittest.TestCase):
             hist = shadowshelf._read_action_history(tmp / "mirror" / "state")
             self.assertEqual(hist[0]["action"], "pull")
             self.assertEqual(hist[0]["summary"]["remote_done"], 0)
+
+
+class WatchRenderingAndPerformanceTests(unittest.TestCase):
+    def test_status_server_time_json_and_human(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            cfg = write_config(tmp)
+            remote_status = {
+                "generated_at": "2026-12-21T12:34:56+00:00",
+                "counts": {"queued": 1, "running": 0, "done": 0, "error": 0},
+                "backlog": {},
+                "jobs": [],
+            }
+            with mock.patch.object(
+                shadowshelf, "_remote_status_call", return_value=remote_status
+            ):
+                args = shadowshelf.build_parser().parse_args(
+                    ["status", "--json", "--config", str(cfg)]
+                )
+                rc, out = capture_stdout(lambda: shadowshelf.cmd_status(args))
+                self.assertEqual(rc, 0)
+                payload = json.loads(out)
+                self.assertEqual(payload["server_time"], remote_status["generated_at"])
+                self.assertEqual(
+                    payload["remote"]["generated_at"], remote_status["generated_at"]
+                )
+                hargs = shadowshelf.build_parser().parse_args(
+                    ["status", "--config", str(cfg)]
+                )
+                rc, out = capture_stdout(lambda: shadowshelf.cmd_status(hargs))
+                self.assertEqual(rc, 0)
+                self.assertIn("server 2026-12-21T12:34:56+00:00", out)
+
+    def test_watch_keeps_old_output_until_new_data_ready(self):
+        events = []
+
+        class FakeTTY:
+            def __init__(self):
+                self.parts = []
+
+            def isatty(self):
+                return True
+
+            def write(self, text):
+                self.parts.append(text)
+                if "waiting for queried data" in text:
+                    events.append("status-query")
+                elif "waiting " in text:
+                    events.append("status-wait")
+                elif "\x1b[2J\x1b[H" in text:
+                    events.append("clear")
+
+            def flush(self):
+                pass
+
+        fake_out = FakeTTY()
+        calls = {"fetch": 0}
+
+        def fetch():
+            calls["fetch"] += 1
+            events.append(f"fetch-start-{calls['fetch']}")
+            events.append(f"fetch-end-{calls['fetch']}")
+            return {"n": calls["fetch"]}
+
+        def render(data):
+            events.append("render")
+            fake_out.write(f"rendered {data['n']}\n")
+            if data["n"] >= 2:
+                raise KeyboardInterrupt
+
+        args = shadowshelf.build_parser().parse_args(
+            ["status", "--watch", "--watch-interval", "5", "--config", "/nope"]
+        )
+        with mock.patch.object(shadowshelf.sys, "stdout", fake_out), mock.patch.object(
+            shadowshelf.time, "sleep", return_value=None
+        ):
+            rc = shadowshelf._watch_loop(args, fetch, render)
+        self.assertEqual(rc, 0)
+        # No clear before the first query completes; second clear happens only
+        # after fetch-end-2 (old output stayed visible during fetch-start-2).
+        self.assertEqual(
+            events[:8],
+            [
+                "clear",
+                "status-query",
+                "fetch-start-1",
+                "fetch-end-1",
+                "render",
+                "status-wait",
+                "status-query",
+                "fetch-start-2",
+            ],
+        )
+        # Second clear only after second fetch completes; no clear while query
+        # is in flight after the first render.
+        self.assertEqual(events[8:10], ["fetch-end-2", "clear"])
+        self.assertEqual(events[10], "render")
+        joined = "".join(fake_out.parts)
+        self.assertIn("waiting for queried data to come in", joined)
+        self.assertIn("until next refresh", joined)
+
+    def test_remote_gpu_status_cache_and_stale_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            ok = mock.Mock(returncode=0, stdout="Test GPU, 8192, 1024, 7168, 42, 3, 50, 60\n")
+            with mock.patch.object(
+                shadowshelf_remote.subprocess, "run", return_value=ok
+            ) as run:
+                gpu1 = shadowshelf_remote._gpu_status(root)
+                gpu2 = shadowshelf_remote._gpu_status(root)
+            self.assertEqual(gpu1["name"], "Test GPU")
+            self.assertEqual(gpu1["memory_total_mb"], 8192.0)
+            self.assertEqual(gpu2, gpu1)
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue((root / "logs" / "gpu-status.json").exists())
+            with mock.patch.object(
+                shadowshelf_remote, "_GPU_CACHE_TTL_SECONDS", 0.0
+            ), mock.patch.object(
+                shadowshelf_remote.subprocess,
+                "run",
+                side_effect=shadowshelf_remote.subprocess.TimeoutExpired("nvidia-smi", 2),
+            ):
+                stale = shadowshelf_remote._gpu_status(root)
+            self.assertEqual(stale, gpu1)
+
+
+class BacklogTests(unittest.TestCase):
+    def test_backlog_includes_done_awaiting_pull_until_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "remote"
+            shadowshelf_remote._ensure_layout(root)
+            incoming = root / "incoming"
+            (incoming / "RUN1.pdf").write_bytes(b"%PDF")
+            (incoming / "RUN1.json").write_text(
+                json.dumps(make_manifest("RUN1", page_count=40)), encoding="utf-8"
+            )
+            (root / "jobs" / "RUN1").mkdir(parents=True)
+            (root / "jobs" / "RUN1" / "status.json").write_text(
+                json.dumps(
+                    {
+                        "attachment_key": "RUN1",
+                        "state": "running",
+                        "chunks_done": 1,
+                        "chunks_total": 2,
+                        "pages_done": 20,
+                        "pages_total": 40,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "out" / "DONE1.json").write_text(
+                json.dumps(
+                    {
+                        "attachment_key": "DONE1",
+                        "state": "done",
+                        "chunks_done": 1,
+                        "chunks_total": 1,
+                        "pages_done": 10,
+                        "pages_total": 10,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "out" / "DONE1.md").write_text("done", encoding="utf-8")
+            with mock.patch.object(shadowshelf_remote, "_gpu_status", return_value=None):
+                st = shadowshelf_remote._status_obj(root)
+            backlog = st["backlog"]
+            self.assertEqual(backlog["pages_total"], 50)
+            self.assertEqual(backlog["pages_done"], 30)
+            self.assertEqual(backlog["pages_remaining"], 20)
+            # Pull/ack removes done job from the progress denominator.
+            shadowshelf_remote._remove_key_files(root, "DONE1", all_files=False)
+            with mock.patch.object(shadowshelf_remote, "_gpu_status", return_value=None):
+                st2 = shadowshelf_remote._status_obj(root)
+            self.assertEqual(st2["backlog"]["pages_total"], 40)
+            self.assertEqual(st2["backlog"]["pages_done"], 20)
+            self.assertEqual(st2["backlog"]["pages_remaining"], 20)
+
 
 
 if __name__ == "__main__":

@@ -89,7 +89,7 @@ def _default_config() -> dict:
             "tessdata_prefix": "",
         },
         "local": {"jobs": 2, "threads": 4},
-        "watch": {"interval": 5.0},
+        "watch": {"interval": 15.0},
         "remote": {
             "host": "filmcutter",
             "root": "C:/Users/dm5635/shadowshelf",
@@ -393,7 +393,7 @@ def _resolve_runtime(args: argparse.Namespace) -> argparse.Namespace:
             getattr(args, "watch_interval", None),
             "SHADOWSHELF_WATCH_INTERVAL",
             watch_cfg.get("interval"),
-            5.0,
+            15.0,
         )
     )
     if args.watch_interval < 0:
@@ -4274,9 +4274,11 @@ def _single_status_payload(args: argparse.Namespace) -> dict:
         - counts["pulled"]
         - counts["error"],
     )
+    server_time = remote_status.get("generated_at") if remote_error is None else None
     return {
         "schema": "shadowshelf-single-status-v1",
         "generated_at": _now_iso(),
+        "server_time": server_time,
         "remote_reachable": remote_error is None,
         "remote_error": remote_error,
         "summary": counts,
@@ -4284,8 +4286,9 @@ def _single_status_payload(args: argparse.Namespace) -> dict:
     }
 
 
-def _render_single_status(args: argparse.Namespace, *, compact_json: bool = False) -> None:
-    payload = _single_status_payload(args)
+def _render_single_status_payload(
+    args: argparse.Namespace, payload: dict, *, compact_json: bool = False
+) -> None:
     as_json = bool(getattr(args, "json", False))
     if as_json:
         if compact_json:
@@ -4294,10 +4297,12 @@ def _render_single_status(args: argparse.Namespace, *, compact_json: bool = Fals
             print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         return
     st = _single_style_fns()
+    header_parts = [st["dim"](f"local {payload.get('generated_at') or '-'}")]
+    header_parts.append(st["dim"](f"server {payload.get('server_time') or '-'}"))
     print(
         st["bold"](st["cyan"]("shadowshelf single status"))
         + "  "
-        + st["dim"](str(payload.get("generated_at") or ""))
+        + "  ".join(header_parts)
     )
     if not payload.get("remote_reachable"):
         print("  " + st["red"]("✗ remote unreachable: ") + str(payload.get("remote_error")))
@@ -4326,6 +4331,11 @@ def _render_single_status(args: argparse.Namespace, *, compact_json: bool = Fals
         sys.stdout.flush()
 
 
+def _render_single_status(args: argparse.Namespace, *, compact_json: bool = False) -> None:
+    payload = _single_status_payload(args)
+    _render_single_status_payload(args, payload, compact_json=compact_json)
+
+
 def cmd_single_status(args: argparse.Namespace) -> int:
     if getattr(args, "history", None) is not None:
         _resolve_runtime(args)
@@ -4338,10 +4348,13 @@ def cmd_single_status(args: argparse.Namespace) -> int:
     if getattr(args, "watch", False):
         as_json = bool(getattr(args, "json", False))
 
-        def render(_first: bool) -> None:
-            _render_single_status(args, compact_json=as_json)
+        def fetch():
+            return _single_status_payload(args)
 
-        return _watch_loop(args, render)
+        def render(payload: dict) -> None:
+            _render_single_status_payload(args, payload, compact_json=as_json)
+
+        return _watch_loop(args, fetch, render)
     _render_single_status(args)
     return 0
 
@@ -4821,6 +4834,7 @@ def _status_simple_data(data: dict, *, remote_only: bool = False) -> dict:
     simple: dict = {
         "ready": bool(data.get("ready")),
         "state": data.get("state"),
+        "server_time": data.get("server_time"),
     }
     if not remote_only:
         simple.update(
@@ -4925,7 +4939,13 @@ def _render_status_human(
             text += "  " + dim(suffix)
         print(text)
 
-    print(bold(cyan("shadowshelf status")) + "  " + dim(str(data.get("generated_at") or "")))
+    server_time = data.get("server_time")
+    header_parts = [dim(f"local {data.get('generated_at') or '-'}")]
+    if server_time:
+        header_parts.append(dim(f"server {server_time}"))
+    else:
+        header_parts.append(dim("server -"))
+    print(bold(cyan("shadowshelf status")) + "  " + "  ".join(header_parts))
     state = str(data.get("state") or "unknown")
     state_style = {
         "ready": (green, "✓"),
@@ -5251,40 +5271,104 @@ def _watch_interval_seconds(args: argparse.Namespace) -> float:
     if value is None:
         env_val = os.environ.get("SHADOWSHELF_WATCH_INTERVAL")
         try:
-            value = float(env_val) if env_val not in (None, "") else 5.0
+            value = float(env_val) if env_val not in (None, "") else 15.0
         except (TypeError, ValueError):
-            value = 5.0
+            value = 15.0
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        seconds = 5.0
+        seconds = 15.0
     return max(0.0, seconds)
 
 
-def _watch_loop(args: argparse.Namespace, render_once) -> int:
-    """Repeat render_once until interrupted with Ctrl-C."""
+def _watch_loop(
+    args: argparse.Namespace,
+    fetch_once,
+    render_once=None,
+) -> int:
+    """Repeatedly fetch fresh data, then replace the displayed output.
+
+    The previous output stays visible while the next query runs; only after
+    new data has arrived is the screen cleared and redrawn. A status line
+    distinguishes waiting between refreshes from waiting for queried data.
+    ``render_once=None`` keeps the legacy two-argument callback form.
+    """
+    legacy = render_once is None
+    legacy_render = fetch_once if legacy else None
     first = True
     as_json = bool(getattr(args, "json", False))
     try:
+        tty = bool(sys.stdout.isatty())
+    except Exception:
+        tty = False
+    status_active = False
+
+    def write_status(text: str) -> None:
+        nonlocal status_active
+        if as_json:
+            return
+        if tty:
+            sys.stdout.write("\r\x1b[K" + text)
+            sys.stdout.flush()
+            status_active = True
+        else:
+            print(text, flush=True)
+
+    def clear_status_line() -> None:
+        nonlocal status_active
+        if tty and status_active:
+            sys.stdout.write("\r\x1b[K")
+            sys.stdout.flush()
+            status_active = False
+
+    def clear_screen() -> None:
+        nonlocal status_active
+        if tty:
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+            status_active = False
+
+    try:
+        # Enter the full-screen watch view immediately for human TTY output.
+        if tty and not as_json:
+            clear_screen()
         while True:
-            if (
-                not first
-                and not as_json
-                and sys.stdout.isatty()
-            ):
-                sys.stdout.write("\x1b[2J\x1b[H")
-                sys.stdout.flush()
-            render_once(first)
+            cycle_start = time.monotonic()
+            write_status("  ⟳ waiting for queried data to come in...")
+            data = None if legacy else fetch_once()
+            # Only replace the old output now that the new data is ready.
+            if not as_json:
+                if not first:
+                    clear_screen()
+                else:
+                    clear_status_line()
+            if legacy:
+                legacy_render(first)
+            else:
+                render_once(data)
             first = False
             interval = _watch_interval_seconds(args)
-            if interval > 0:
-                time.sleep(interval)
+            elapsed = time.monotonic() - cycle_start
+            wait = max(0.0, interval - elapsed)
+            if not legacy and not as_json:
+                write_status(
+                    f"  ○ waiting {wait:.1f}s until next refresh (Ctrl-C to stop)"
+                )
+            if wait > 0:
+                time.sleep(wait)
     except KeyboardInterrupt:
         if not as_json:
-            try:
-                print()
-            except Exception:
-                pass
+            if tty and status_active:
+                try:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+            else:
+                try:
+                    print()
+                except Exception:
+                    pass
         return 0
 
 
@@ -5433,9 +5517,11 @@ def _collect_status_data(args: argparse.Namespace) -> dict:
         state = "uninitialized"
     else:
         state = "ready"
+    server_time = remote.get("generated_at") if remote.get("reachable") else None
     return {
         "schema": "shadowshelf-status-v1",
         "generated_at": _now_iso(),
+        "server_time": server_time,
         "ready": state == "ready",
         "state": state,
         "local": local,
@@ -5443,8 +5529,9 @@ def _collect_status_data(args: argparse.Namespace) -> dict:
     }
 
 
-def _render_status_once(args: argparse.Namespace, *, compact_json: bool = False) -> None:
-    data = _collect_status_data(args)
+def _render_status_data(
+    args: argparse.Namespace, data: dict, *, compact_json: bool = False
+) -> None:
     remote_only = bool(getattr(args, "remote", False))
     as_json = bool(getattr(args, "json", False))
     simple = bool(getattr(args, "simple", False))
@@ -5464,6 +5551,7 @@ def _render_status_once(args: argparse.Namespace, *, compact_json: bool = False)
             payload = {
                 "schema": data["schema"],
                 "generated_at": data["generated_at"],
+                "server_time": data.get("server_time"),
                 "ready": data["ready"],
                 "state": data["state"],
                 "remote": data["remote"],
@@ -5480,6 +5568,11 @@ def _render_status_once(args: argparse.Namespace, *, compact_json: bool = False)
         sys.stdout.flush()
 
 
+def _render_status_once(args: argparse.Namespace, *, compact_json: bool = False) -> None:
+    data = _collect_status_data(args)
+    _render_status_data(args, data, compact_json=compact_json)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "history", None) is not None:
         _resolve_runtime(args)
@@ -5492,10 +5585,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "watch", False):
         as_json = bool(getattr(args, "json", False))
 
-        def render(_first: bool) -> None:
-            _render_status_once(args, compact_json=as_json)
+        def fetch():
+            return _collect_status_data(args)
 
-        return _watch_loop(args, render)
+        def render(data: dict) -> None:
+            _render_status_data(args, data, compact_json=as_json)
+
+        return _watch_loop(args, fetch, render)
     _render_status_once(args)
     return 0
 
@@ -5588,7 +5684,7 @@ def _add_watch_history_args(
         "--watch-interval",
         type=float,
         default=None,
-        help="seconds between watch refreshes (default: config watch.interval or 5)",
+        help="seconds between watch refreshes (default: config watch.interval or 15)",
     )
     if add_json:
         parser.add_argument(

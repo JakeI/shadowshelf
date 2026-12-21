@@ -186,7 +186,7 @@ matches are discarded instead of pulled. Use `--only KEY`, `--limit N`,
 
 `push -w`/`push --watch` runs the normal push and then immediately switches to
 a live-refreshing `status --watch`. `status --watch` refreshes the normal
-status view at the configured interval (`watch.interval`, default 5 seconds;
+status view at the configured interval (`watch.interval`, default 15 seconds;
 `--watch-interval` overrides per invocation) until Ctrl-C. `pull --watch` is
 accepted and ignored. `--history` on `push` and `pull` shows the invocation log
 (newest first); `--history=N` limits it to the N most recent actions. The log
@@ -228,7 +228,7 @@ remote:
     zotero: 10        # higher number = runs first
     single: 100       # `single push` jobs preempt Zotero jobs at chunk boundaries
 watch:
-  interval: 5.0       # seconds between --watch refreshes
+  interval: 15.0      # seconds between --watch refreshes
 ```
 
 Workers claim jobs with per-key locks so multiple workers never duplicate
