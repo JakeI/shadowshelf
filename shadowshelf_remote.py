@@ -35,6 +35,44 @@ from pathlib import Path
 import shadowshelf_docling_worker as dw
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_DEFAULT_PRIORITY = 10
+_DEFAULT_SINGLE_PRIORITY = 100
+
+
+def _manifest_priority(manifest: dict) -> int:
+    try:
+        return int(manifest.get("priority") or _DEFAULT_PRIORITY)
+    except (TypeError, ValueError):
+        return _DEFAULT_PRIORITY
+
+
+def _manifest_kind(manifest: dict) -> str:
+    kind = manifest.get("kind")
+    if kind:
+        return str(kind)
+    return "single" if manifest.get("single") else "zotero"
+
+
+def _manifest_status_fields(manifest: dict) -> dict:
+    """Queue metadata surfaced by status and preserved through job states."""
+    fields = {
+        "priority": _manifest_priority(manifest),
+        "kind": _manifest_kind(manifest),
+    }
+    for name in (
+        "source_name",
+        "source_path",
+        "output_dir",
+        "cwd",
+        "citekey",
+        "asset_name",
+    ):
+        value = manifest.get(name)
+        if value is not None:
+            fields[name] = value
+    if manifest.get("single") is not None:
+        fields["single"] = bool(manifest.get("single"))
+    return fields
 
 
 def _now_iso() -> str:
@@ -664,8 +702,8 @@ def _read_history_records(root: Path) -> list[dict]:
 
 
 def _manifest_history_fields(manifest: dict) -> dict:
-    """Stable, non-path metadata that describes a conversion job."""
-    return {
+    """Stable metadata that describes a conversion job."""
+    fields = {
         "job": manifest.get("attachment_key"),
         "citekey": manifest.get("citekey"),
         "asset_name": manifest.get("asset_name"),
@@ -676,7 +714,13 @@ def _manifest_history_fields(manifest: dict) -> dict:
         "engine_version": manifest.get("engine_version"),
         "queued_at": manifest.get("queued_at"),
         "pipeline": manifest.get("pipeline") or {},
+        "priority": _manifest_priority(manifest),
+        "kind": _manifest_kind(manifest),
     }
+    for name in ("source_path", "output_dir", "cwd"):
+        if manifest.get(name) is not None:
+            fields[name] = manifest.get(name)
+    return fields
 
 
 def _converter_config(manifest: dict) -> dict:
@@ -764,6 +808,7 @@ def _write_out_error(root: Path, key: str, manifest: dict, error: str, duration:
         "page_count": manifest.get("page_count"),
         "duration": duration,
         "updated_at": _now_iso(),
+        **_manifest_status_fields(manifest),
     }
     _atomic_write_json(root / "out" / f"{key}.json", obj)
 
@@ -792,6 +837,11 @@ def _process_job(
     pages_done = 0
     pages_total = 0
     chunks_converted_run = 0
+    incoming_dir = root / "incoming"
+    try:
+        known_incoming = {p.name for p in incoming_dir.glob("*.json")}
+    except OSError:
+        known_incoming = set()
     try:
         if not key or not _KEY_RE.fullmatch(key):
             raise ValueError(f"invalid attachment key: {key!r}")
@@ -861,6 +911,7 @@ def _process_job(
             "measured_pages": measured_pages,
             "pages_per_min": round(initial_rate, 3) if initial_rate else None,
             "eta_seconds": round(initial_eta, 1) if initial_eta is not None else None,
+            **_manifest_status_fields(manifest),
         }
         _atomic_write_json(job_status_path, status)
         _write_worker_status(
@@ -1064,6 +1115,67 @@ def _process_job(
                 f"job {key}: chunk {chunk_number}/{total} pages {first}-{last} done: "
                 f"{perf_line}{eta_note}"
             )
+            current_priority = _manifest_priority(manifest)
+            pending_higher = _new_higher_priority_pending(
+                root, known_incoming, current_priority
+            )
+            if pending_higher is not None:
+                # Yield at the chunk boundary to a newly queued higher-priority
+                # job (for example a `single` PDF). Completed chunks and the
+                # incoming manifest stay intact so this job resumes later.
+                pause_now = _now_iso()
+                status.update(
+                    {
+                        "state": "queued",
+                        "paused": True,
+                        "paused_at": pause_now,
+                        "pause_reason": (
+                            f"higher priority job {pending_higher[0]} "
+                            f"(priority {pending_higher[1]})"
+                        ),
+                        "duration": time.monotonic() - started,
+                        "updated_at": pause_now,
+                        "current_chunk": None,
+                        "worker_pid": None,
+                    }
+                )
+                _atomic_write_json(job_status_path, status)
+                _append_history(
+                    root,
+                    "job_paused",
+                    pid=pid,
+                    pending_job=pending_higher[0],
+                    pending_priority=pending_higher[1],
+                    chunks_done=done,
+                    chunks_total=total,
+                    pages_done=pages_done,
+                    pages_total=pages_total,
+                    paused_at=pause_now,
+                    **_manifest_history_fields(manifest),
+                )
+                _log(
+                    f"job {key}: paused after chunk {chunk_number}/{total}; "
+                    f"higher priority job {pending_higher[0]} "
+                    f"(priority {pending_higher[1]}) is queued"
+                )
+                _write_worker_status(
+                    root,
+                    pid,
+                    priority=priority,
+                    state="idle",
+                    current_key=None,
+                    chunks_done=0,
+                    chunks_total=0,
+                    pages_done=0,
+                    pages_total=0,
+                    current_chunk=None,
+                    last_chunk=None,
+                    measured_seconds=0.0,
+                    measured_pages=0,
+                    pages_per_min=None,
+                    eta_seconds=None,
+                )
+                return "paused"
         parts = []
         asset_files: dict[str, Path] = {}
         for p in paths:
@@ -1131,6 +1243,7 @@ def _process_job(
             "perf": out_perf,
             "completed_at": _now_iso(),
             "updated_at": _now_iso(),
+            **_manifest_status_fields(manifest),
         }
         _atomic_write_json(out_json, out_obj)
         _append_history(
@@ -1184,6 +1297,7 @@ def _process_job(
             pages_per_min=None,
             eta_seconds=None,
         )
+        return "done"
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=12)}"
         duration = time.monotonic() - started
@@ -1270,9 +1384,10 @@ def _process_job(
             eta_seconds=None,
             last_error=f"{key}: {err.splitlines()[0] if err else ''}",
         )
+        return "error"
 
 def _pending_manifests(root: Path) -> list[tuple[Path, dict]]:
-    items: list[tuple[float, Path, dict]] = []
+    items: list[tuple[int, float, Path, dict]] = []
     incoming = root / "incoming"
     if not incoming.exists():
         return []
@@ -1311,9 +1426,46 @@ def _pending_manifests(root: Path) -> list[tuple[Path, dict]]:
             mtime = mpath.stat().st_mtime
         except OSError:
             mtime = 0.0
-        items.append((mtime, mpath, manifest))
-    items.sort(key=lambda x: (x[0], x[1].name))
-    return [(p, m) for _, p, m in items]
+        items.append((_manifest_priority(manifest), mtime, mpath, manifest))
+    # Higher priority runs first (single=100 before zotero=10); equal priority
+    # jobs run in the order they were queued.
+    items.sort(key=lambda x: (-x[0], x[1], x[2].name))
+    return [(p, m) for _, _, p, m in items]
+
+
+def _new_higher_priority_pending(
+    root: Path, known_incoming: set[str], current_priority: int
+) -> tuple[str, int] | None:
+    """Find a newly queued manifest with a strictly higher priority.
+
+    Only files that appeared in incoming/ after the current job started are
+    examined, so a large existing backlog does not slow down chunk conversion.
+    """
+    incoming = root / "incoming"
+    try:
+        paths = list(incoming.glob("*.json"))
+    except OSError:
+        return None
+    for mpath in paths:
+        if mpath.name in known_incoming:
+            continue
+        manifest = _read_json(mpath)
+        if not manifest:
+            continue
+        key = str(manifest.get("attachment_key") or mpath.stem)
+        if not _KEY_RE.fullmatch(key):
+            continue
+        priority = _manifest_priority(manifest)
+        if priority <= current_priority:
+            continue
+        out_json = root / "out" / f"{key}.json"
+        out_md = root / "out" / f"{key}.md"
+        existing = _read_json(out_json) if out_json.exists() else None
+        if existing and existing.get("state") == "done" and out_md.exists():
+            continue
+        return key, priority
+    return None
+
 
 def cmd_worker(args: argparse.Namespace) -> int:
     root = Path(args.root)
@@ -1523,6 +1675,7 @@ def _status_obj(
                 "page_count": m.get("page_count"),
                 "queued_at": m.get("queued_at"),
                 "updated_at": m.get("queued_at"),
+                **_manifest_status_fields(m),
             }
     jobs_root = root / "jobs"
     if jobs_root.exists():
@@ -1683,13 +1836,17 @@ def _status_obj(
     return result
 
 def cmd_status(args: argparse.Namespace) -> int:
+    # Keep protocol JSON strictly ASCII: Windows consoles/SSH pipes may use a
+    # legacy code page (for example cp1252) that cannot encode characters such
+    # as Romanian ţ found in source paths or metadata. JSON \u escapes are
+    # decoded transparently by the local json.loads() caller.
     print(
         json.dumps(
             _status_obj(
                 Path(args.root),
                 include_performance=bool(getattr(args, "performance", False)),
             ),
-            ensure_ascii=False,
+            ensure_ascii=True,
         )
     )
     return 0
@@ -1842,6 +1999,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # SSH/Windows pipes often default to a legacy charmap (cp1252). Make
+    # console/log output UTF-8 and non-fatal for unusual path characters.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except Exception:
+            pass
     args = build_parser().parse_args(argv)
     return int(args.func(args))
 

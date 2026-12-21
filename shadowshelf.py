@@ -14,6 +14,7 @@ import argparse
 import collections
 import datetime as _dt
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -88,6 +89,7 @@ def _default_config() -> dict:
             "tessdata_prefix": "",
         },
         "local": {"jobs": 2, "threads": 4},
+        "watch": {"interval": 5.0},
         "remote": {
             "host": "filmcutter",
             "root": "C:/Users/dm5635/shadowshelf",
@@ -103,6 +105,9 @@ def _default_config() -> dict:
             "tessdata_prefix": "",
             "connect_timeout": 20,
             "command_timeout": 120,
+            # Job queue priorities: higher numbers run first. All single-file
+            # jobs run before regular Zotero jobs; equal priorities stay FIFO.
+            "priorities": {"zotero": 10, "single": 100},
         },
     }
 
@@ -164,6 +169,7 @@ def _resolve_runtime(args: argparse.Namespace) -> argparse.Namespace:
     pipeline = cfg.get("pipeline") or {}
     local = cfg.get("local") or {}
     remote = cfg.get("remote") or {}
+    watch_cfg = cfg.get("watch") or {}
     args.config_path = str(cfg_path) if cfg_path else None
     args.cfg = cfg
     root_dir = Path(
@@ -355,6 +361,43 @@ def _resolve_runtime(args: argparse.Namespace) -> argparse.Namespace:
             120,
         )
     )
+    priorities = remote.get("priorities")
+    if not isinstance(priorities, dict):
+        priorities = cfg.get("priorities")
+    if not isinstance(priorities, dict):
+        priorities = {}
+    args.remote_zotero_priority = int(
+        _choose(
+            getattr(args, "remote_zotero_priority", None),
+            "SHADOWSHELF_REMOTE_ZOTERO_PRIORITY",
+            priorities.get("zotero", remote.get("zotero_priority")),
+            10,
+        )
+    )
+    args.remote_single_priority = int(
+        _choose(
+            getattr(args, "remote_single_priority", None),
+            "SHADOWSHELF_REMOTE_SINGLE_PRIORITY",
+            priorities.get(
+                "single",
+                priorities.get(
+                    "single_file",
+                    remote.get("single_priority"),
+                ),
+            ),
+            100,
+        )
+    )
+    args.watch_interval = float(
+        _choose(
+            getattr(args, "watch_interval", None),
+            "SHADOWSHELF_WATCH_INTERVAL",
+            watch_cfg.get("interval"),
+            5.0,
+        )
+    )
+    if args.watch_interval < 0:
+        args.watch_interval = 0.0
     return args
 
 
@@ -393,6 +436,135 @@ def _append_local_history(state_dir: Path, event: str, **fields) -> None:
             fh.flush()
     except Exception:
         pass
+
+
+def _action_history_path(state_dir: Path) -> Path:
+    return state_dir / "action-history.jsonl"
+
+
+def _record_action_history(
+    state_dir: Path,
+    action: str,
+    summary: dict,
+    *,
+    status: str = "ok",
+    details: dict | None = None,
+) -> None:
+    """Append one push/pull invocation record to the durable action log."""
+    record = {
+        "schema": "shadowshelf-actions-v1",
+        "timestamp": _now_iso(),
+        "action": str(action),
+        "status": str(status),
+        "summary": dict(summary or {}),
+    }
+    if details:
+        record["details"] = details
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        line = (
+            json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        )
+        with open(_action_history_path(state_dir), "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception:
+        # History must never break the actual push/pull operation.
+        pass
+
+
+def _read_action_history(state_dir: Path, limit: int | None = None) -> list[dict]:
+    path = _action_history_path(state_dir)
+    records: list[dict] = []
+    if not path.exists():
+        return records
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("action"):
+                    records.append(obj)
+    except OSError:
+        return []
+    records.reverse()  # most recent first
+    if limit is not None:
+        records = records[: max(0, int(limit))]
+    return records
+
+
+def _render_action_history(
+    state_dir: Path,
+    *,
+    as_json: bool = False,
+    limit: int | None = 20,
+) -> None:
+    records = _read_action_history(state_dir)
+    total = len(records)
+    if limit is not None:
+        records = records[: max(0, int(limit))]
+    if as_json:
+        print(json.dumps(records, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    color = _status_use_color()
+
+    def c(text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if color else text
+
+    def bold(text: str) -> str:
+        return c(text, "1")
+
+    def dim(text: str) -> str:
+        return c(text, "90")
+
+    def green(text: str) -> str:
+        return c(text, "32")
+
+    def red(text: str) -> str:
+        return c(text, "31")
+
+    def cyan(text: str) -> str:
+        return c(text, "36")
+
+    print(
+        bold(cyan("shadowshelf action history"))
+        + "  "
+        + dim(f"{len(records)} shown / {total} recorded")
+    )
+    if not records:
+        print("  " + dim("○ no push/pull actions recorded yet"))
+        return
+    for rec in records:
+        ts = str(rec.get("timestamp") or "")
+        if len(ts) >= 19:
+            ts = ts[:19].replace("T", " ")
+        ok = str(rec.get("status") or "ok") == "ok"
+        mark = green("✓") if ok else red("✗")
+        action = str(rec.get("action") or "?")
+        summary = rec.get("summary") or {}
+        if isinstance(summary, dict):
+            summary_text = "  ".join(
+                f"{k}={summary[k]}"
+                for k in sorted(summary)
+            )
+        else:
+            summary_text = str(summary)
+        details = rec.get("details") or {}
+        extra = ""
+        if isinstance(details, dict):
+            if details.get("output_dir"):
+                extra = f"  {dim('output=' + str(details.get('output_dir')))}"
+            elif details.get("cwd") and action.startswith("single"):
+                extra = f"  {dim('cwd=' + str(details.get('cwd')))}"
+        print(
+            f"  {dim(ts)}  {mark} {bold(action.ljust(12))}  {summary_text}{extra}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2544,7 +2716,7 @@ def _scp_base(args: argparse.Namespace) -> list[str]:
 def _remote_command(args: argparse.Namespace, *tokens: str) -> str:
     script_path = _remote_join(args.remote_root, args.remote_script)
     base = (
-        f"& {_ps_quote(args.remote_python)} {_ps_quote(script_path)}"
+        f"& {_ps_quote(args.remote_python)} -X utf8 {_ps_quote(script_path)}"
         f" --root {_ps_quote(args.remote_root)}"
     )
     # Our remote CLI expects the subcommand after global --root; tokens are
@@ -2557,6 +2729,10 @@ def _remote_cli_command(args: argparse.Namespace, subcommand: str, extra: list[s
     pieces = [
         "&",
         _ps_quote(args.remote_python),
+        # Force UTF-8 stdio even on Windows legacy code pages so status/log
+        # JSON containing unicode metadata or paths never crashes charmap.
+        "-X",
+        "utf8",
         _ps_quote(script_path),
         _ps_quote(subcommand),
         "--root",
@@ -2792,6 +2968,177 @@ def _matches_only(att: dict, only_filter: set[str]) -> bool:
     return bool(candidates & only_filter)
 
 
+# ---------------------------------------------------------------------------
+# Single-file conversions
+
+
+def _single_records_path(state_dir: Path) -> Path:
+    return state_dir / "single" / "jobs.json"
+
+
+def _load_single_records(state_dir: Path) -> dict[str, dict]:
+    path = _single_records_path(state_dir)
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    jobs = obj.get("jobs") if isinstance(obj, dict) else None
+    if not isinstance(jobs, dict):
+        return {}
+    return {
+        str(k): dict(v)
+        for k, v in jobs.items()
+        if isinstance(v, dict)
+    }
+
+
+def _save_single_records(state_dir: Path, records: dict[str, dict]) -> None:
+    payload = {
+        "schema": "shadowshelf-single-jobs-v1",
+        "updated_at": _now_iso(),
+        "jobs": records,
+    }
+    _atomic_write_text(
+        _single_records_path(state_dir),
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+    )
+
+
+def _single_key(source_path: Path) -> str:
+    resolved = str(Path(source_path).expanduser().resolve(strict=False))
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    return f"single-{digest}"
+
+
+def _single_asset_name(source_path: Path) -> str:
+    return _sanitize_filename(Path(source_path).stem, fallback="document")
+
+
+def _single_destination(record: dict) -> dict:
+    source_path = Path(str(record.get("source_path") or ""))
+    asset_name = str(
+        record.get("asset_name")
+        or _single_asset_name(source_path)
+    )
+    output_dir = record.get("output_dir")
+    base = Path(str(output_dir)) if output_dir else source_path.parent
+    md_name = str(record.get("md_name") or f"{source_path.stem}.md")
+    return {
+        "base_dir": str(base),
+        "markdown": str(base / md_name),
+        "assets": str(base / "assets" / asset_name),
+        "asset_name": asset_name,
+    }
+
+
+def _expand_single_inputs(
+    inputs: list[str], cwd: Path
+) -> tuple[list[Path], list[str]]:
+    """Expand file arguments, directories and globs into absolute PDF paths.
+
+    With no arguments, all ``*.pdf`` files in the invocation directory are
+    selected, as requested for the default single-file workflow.
+    """
+    default_inputs = not inputs
+    specs = list(inputs or [])
+    files: list[Path] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    if default_inputs:
+        try:
+            candidates = sorted(cwd.iterdir())
+        except OSError:
+            candidates = []
+        for match in candidates:
+            if match.is_file() and match.suffix.lower() == ".pdf":
+                resolved = match.resolve(strict=False)
+                seen.add(str(resolved))
+                files.append(resolved)
+        return files, missing
+    for spec in specs:
+        raw = Path(spec).expanduser()
+        p = raw if raw.is_absolute() else (cwd / raw)
+        text = str(p)
+        has_glob = any(ch in text for ch in "*?[")
+        if has_glob:
+            try:
+                matches = sorted(
+                    m
+                    for m in p.parent.iterdir()
+                    if m.is_file()
+                    and fnmatch.fnmatch(m.name.lower(), p.name.lower())
+                )
+            except OSError:
+                matches = []
+            matches = [
+                m for m in matches if m.suffix.lower() == ".pdf"
+            ]
+        elif p.is_dir():
+            matches = sorted(
+                m
+                for m in p.iterdir()
+                if m.is_file() and m.suffix.lower() == ".pdf"
+            )
+        elif p.exists() and p.is_file():
+            matches = [p] if p.suffix.lower() == ".pdf" else []
+        else:
+            matches = []
+            missing.append(spec)
+        if not matches:
+            if spec not in missing:
+                missing.append(spec)
+            continue
+        for match in matches:
+            try:
+                resolved = match.resolve(strict=False)
+            except OSError:
+                resolved = match.absolute()
+            if match.is_file() and match.suffix.lower() == ".pdf":
+                key = str(resolved)
+                if key not in seen:
+                    seen.add(key)
+                    files.append(resolved)
+    return files, missing
+
+
+def _acquire_single_lock(state_dir: Path):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(state_dir / "single.lock", "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
+        return None
+    return lock_fh
+
+
+def _single_record_for_source(
+    source_path: Path,
+    *,
+    output_dir: Path | None,
+    cwd: Path,
+    asset_name: str,
+) -> dict:
+    dest = _single_destination(
+        {
+            "source_path": str(source_path),
+            "output_dir": str(output_dir) if output_dir is not None else None,
+            "asset_name": asset_name,
+        }
+    )
+    return {
+        "attachment_key": _single_key(source_path),
+        "source_path": str(source_path),
+        "source_name": source_path.name,
+        "asset_name": asset_name,
+        "md_name": f"{source_path.stem}.md",
+        "output_dir": str(output_dir) if output_dir is not None else None,
+        "cwd": str(cwd),
+        "destination_md": dest["markdown"],
+        "destination_assets": dest["assets"],
+    }
+
+
 def _remote_pipeline_config(args: argparse.Namespace) -> dict:
     return {
         "ocr": not bool(args.no_ocr),
@@ -2829,12 +3176,25 @@ def cmd_push(args: argparse.Namespace) -> int:
     zotero_dir = Path(args.zotero_dir).expanduser()
     output_dir = Path(args.output_dir).expanduser()
     state_dir = Path(args.state_dir).expanduser()
+    if getattr(args, "history", None) is not None:
+        _render_action_history(
+            state_dir,
+            as_json=bool(getattr(args, "json", False)),
+            limit=int(args.history),
+        )
+        return 0
     state_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / args.output_subdir).mkdir(parents=True, exist_ok=True)
     lock_fh = _acquire_update_lock(state_dir)
     if lock_fh is None:
         _log("another shadowshelf operation is already running", quiet=args.quiet)
+        _record_action_history(
+            state_dir,
+            "push",
+            {"busy": 1, "sent": 0, "errors": 0},
+            status="error",
+        )
         return 3
     tmp_db_dir: Path | None = None
     snapshot_con: sqlite3.Connection | None = None
@@ -2953,6 +3313,8 @@ def cmd_push(args: argparse.Namespace) -> int:
                     "page_count": page_count,
                     "engine_version": engine_version,
                     "queued_at": _now_iso(),
+                    "kind": "zotero",
+                    "priority": int(getattr(args, "remote_zotero_priority", 10)),
                     "pipeline": _remote_pipeline_config(args),
                 }
                 manifest_path = staging_dir / f"{key}.json"
@@ -3040,9 +3402,20 @@ def cmd_push(args: argparse.Namespace) -> int:
         )
         if summary["skipped_done"] and not args.quiet:
             _log(f"{summary['skipped_done']} completed conversion(s) waiting on server; run `shadowshelf pull`")
-        return 0 if summary["errors"] == 0 else 1
+        _record_action_history(
+            state_dir,
+            "push",
+            summary,
+            status="ok" if summary["errors"] == 0 else "error",
+        )
+        rc = 0 if summary["errors"] == 0 else 1
+        if getattr(args, "watch", False):
+            _run_watch_status(args)
+        return rc
     except Exception as exc:
         _log(f"FATAL: {type(exc).__name__}: {exc}", quiet=args.quiet)
+        summary["errors"] += 1
+        _record_action_history(state_dir, "push", summary, status="error")
         return 1
     finally:
         try:
@@ -3113,12 +3486,25 @@ def cmd_pull(args: argparse.Namespace) -> int:
     zotero_dir = Path(args.zotero_dir).expanduser()
     output_dir = Path(args.output_dir).expanduser()
     state_dir = Path(args.state_dir).expanduser()
+    if getattr(args, "history", None) is not None:
+        _render_action_history(
+            state_dir,
+            as_json=bool(getattr(args, "json", False)),
+            limit=int(args.history),
+        )
+        return 0
     state_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / args.output_subdir).mkdir(parents=True, exist_ok=True)
     lock_fh = _acquire_update_lock(state_dir)
     if lock_fh is None:
         _log("another shadowshelf operation is already running", quiet=args.quiet)
+        _record_action_history(
+            state_dir,
+            "pull",
+            {"busy": 1, "pulled": 0, "errors": 0},
+            status="error",
+        )
         return 3
     tmp_db_dir: Path | None = None
     snapshot_con: sqlite3.Connection | None = None
@@ -3127,6 +3513,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
     summary = {
         "pulled": 0,
         "skipped_stale": 0,
+        "skipped_conflict": 0,
         "errors": 0,
         "remote_done": 0,
     }
@@ -3151,7 +3538,14 @@ def cmd_pull(args: argparse.Namespace) -> int:
         asset_root = output_dir / args.output_subdir / "assets"
         only_filter = {x.casefold() for x in (args.only or [])}
         status = _remote_json(args, "status", timeout=max(10, min(args.remote_command_timeout, 30)))
-        done_jobs = [j for j in (status.get("jobs") or []) if str(j.get("state")) == "done"]
+        done_jobs = [
+            j
+            for j in (status.get("jobs") or [])
+            if str(j.get("state")) == "done"
+            and not (
+                str(j.get("kind") or "") == "single" or j.get("single")
+            )
+        ]
         summary["remote_done"] = len(done_jobs)
         if args.limit is not None:
             done_jobs = done_jobs[: max(0, int(args.limit))]
@@ -3303,9 +3697,17 @@ def cmd_pull(args: argparse.Namespace) -> int:
             f"errors={summary['errors']} remote_done={summary['remote_done']}",
             quiet=args.quiet,
         )
+        _record_action_history(
+            state_dir,
+            "pull",
+            summary,
+            status="ok" if summary["errors"] == 0 else "error",
+        )
         return 0 if summary["errors"] == 0 else 1
     except Exception as exc:
         _log(f"FATAL: {type(exc).__name__}: {exc}", quiet=args.quiet)
+        summary["errors"] += 1
+        _record_action_history(state_dir, "pull", summary, status="error")
         return 1
     finally:
         shutil.rmtree(fetch_dir, ignore_errors=True)
@@ -3321,6 +3723,963 @@ def cmd_pull(args: argparse.Namespace) -> int:
                 state_con.close()
         except Exception:
             pass
+        _release_lock(lock_fh)
+
+
+def _single_style_fns():
+    color = _status_use_color()
+
+    def c(text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if color else text
+
+    return {
+        "plain": lambda s: str(s),
+        "bold": lambda s: c(str(s), "1"),
+        "dim": lambda s: c(str(s), "90"),
+        "red": lambda s: c(str(s), "31"),
+        "green": lambda s: c(str(s), "32"),
+        "yellow": lambda s: c(str(s), "33"),
+        "cyan": lambda s: c(str(s), "36"),
+        "magenta": lambda s: c(str(s), "35"),
+    }
+
+
+def _render_single_job_line(job: dict, style: dict) -> str:
+    state = str(job.get("state") or "unknown")
+    symbol_map = {
+        "running": ("◐", style["cyan"]),
+        "queued": ("○", style["yellow"]),
+        "paused": ("○", style["yellow"]),
+        "done": ("⇣", style["magenta"]),
+        "pulled": ("✓", style["green"]),
+        "error": ("✗", style["red"]),
+        "stale": ("✗", style["red"]),
+    }
+    symbol, paint = symbol_map.get(state, ("●", style["yellow"]))
+    parts = [
+        paint(symbol),
+        style["bold"](str(job.get("attachment_key") or "")),
+        str(job.get("source_name") or Path(str(job.get("source_path") or "")).name),
+        paint(state),
+    ]
+    chunks_total = int(job.get("chunks_total") or 0)
+    if chunks_total:
+        chunks_done = int(job.get("chunks_done") or 0)
+        parts.append(f"chunks {chunks_done}/{chunks_total}")
+    pages_total = int(job.get("pages_total") or 0)
+    if pages_total:
+        pages_done = int(job.get("pages_done") or 0)
+        pct = 100.0 * pages_done / pages_total if pages_total else 0.0
+        parts.append(
+            f"{_status_bar(pages_done, pages_total, 14)} "
+            f"{pages_done}/{pages_total}p ({pct:.1f}%)"
+        )
+    if job.get("priority") is not None:
+        parts.append(style["dim"](f"p{job.get('priority')}"))
+    line = "  " + "  ".join(parts)
+    destination_md = job.get("destination_md")
+    if destination_md:
+        line += "\n      " + style["dim"]("→ " + str(destination_md))
+    if job.get("destination_assets"):
+        line += "\n      " + style["dim"]("assets " + str(job.get("destination_assets")))
+    if job.get("error"):
+        err = str(job.get("error")).splitlines()[0]
+        line += "\n      " + style["red"]("✗ " + err)
+    return line
+
+
+def cmd_single_push(args: argparse.Namespace) -> int:
+    _resolve_runtime(args)
+    state_dir = Path(args.state_dir).expanduser()
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "history", None) is not None:
+        _render_action_history(
+            state_dir,
+            as_json=as_json,
+            limit=int(args.history),
+        )
+        return 0
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cwd = Path.cwd()
+    lock_fh = _acquire_single_lock(state_dir)
+    if lock_fh is None:
+        summary = {
+            "busy": 1,
+            "sent": 0,
+            "skipped_active": 0,
+            "skipped_done": 0,
+            "missing": 0,
+            "errors": 0,
+        }
+        payload = {
+            "schema": "shadowshelf-single-push-v1",
+            "generated_at": _now_iso(),
+            "cwd": str(cwd),
+            "output_dir": None,
+            "summary": summary,
+            "jobs": [],
+            "missing": [],
+            "error": "another single operation is already running",
+        }
+        _record_action_history(state_dir, "single push", summary, status="error")
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print("shadowshelf single push  " + _single_style_fns()["red"]("✗ busy"))
+        return 3
+    summary = {
+        "sent": 0,
+        "skipped_active": 0,
+        "skipped_done": 0,
+        "missing": 0,
+        "errors": 0,
+    }
+    items: list[dict] = []
+    missing: list[str] = []
+    warnings: list[str] = []
+    output_path: Path | None = None
+    try:
+        files, missing = _expand_single_inputs(
+            list(getattr(args, "files", None) or []), cwd
+        )
+        summary["missing"] = len(missing)
+        if getattr(args, "output", None):
+            op = Path(args.output).expanduser()
+            if not op.is_absolute():
+                op = cwd / op
+            output_path = op.resolve(strict=False)
+        if not files:
+            summary["errors"] += 1
+            payload = {
+                "schema": "shadowshelf-single-push-v1",
+                "generated_at": _now_iso(),
+                "cwd": str(cwd),
+                "output_dir": str(output_path) if output_path else None,
+                "summary": summary,
+                "jobs": items,
+                "missing": missing,
+                "warnings": warnings,
+                "error": "no PDF input files found",
+            }
+            _record_action_history(
+                state_dir,
+                "single push",
+                summary,
+                status="error",
+                details={"cwd": str(cwd), "output_dir": str(output_path) if output_path else None},
+            )
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            else:
+                st = _single_style_fns()
+                print(st["bold"](st["cyan"]("shadowshelf single push")))
+                print("  " + st["red"]("✗ no PDF input files found"))
+                for spec in missing:
+                    print("  " + st["red"]("✗ missing ") + str(spec))
+            return 1
+
+        engine_version = _engine_fingerprint(args)
+        records = _load_single_records(state_dir)
+        records_changed = False
+        _remote_mkdirs(args)
+        _upload_remote_scripts(args)
+        status = _remote_json(
+            args, "status", timeout=max(10, min(args.remote_command_timeout, 30))
+        )
+        remote_jobs = {
+            str(j.get("attachment_key")): j for j in (status.get("jobs") or [])
+        }
+        staging_dir = state_dir / "remote-staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        remote_incoming = _remote_join(args.remote_root, "incoming")
+
+        for source_path in files:
+            key = _single_key(source_path)
+            asset_name = _single_asset_name(source_path)
+            record = _single_record_for_source(
+                source_path,
+                output_dir=output_path,
+                cwd=cwd,
+                asset_name=asset_name,
+            )
+            dest = {
+                "md": record["destination_md"],
+                "assets": record["destination_assets"],
+            }
+            try:
+                size, mtime_ns = _source_fingerprint(source_path)
+                page_count = _pdf_page_count(source_path)
+                record.update(
+                    {
+                        "source_size": size,
+                        "source_mtime_ns": mtime_ns,
+                        "page_count": page_count,
+                        "engine_version": engine_version,
+                        "priority": int(
+                            getattr(args, "remote_single_priority", 100)
+                        ),
+                    }
+                )
+                rjob = remote_jobs.get(key)
+                rstate = str((rjob or {}).get("state") or "")
+                if rjob and rstate in ("queued", "running"):
+                    summary["skipped_active"] += 1
+                    old_rec = records.get(key)
+                    if old_rec is None:
+                        record["status"] = rstate
+                        records[key] = record
+                        records_changed = True
+                    items.append(
+                        {
+                            "attachment_key": key,
+                            "source_path": str(source_path),
+                            "source_name": source_path.name,
+                            "page_count": page_count,
+                            "priority": record["priority"],
+                            "status": "skipped_active",
+                            "destination_md": record["destination_md"],
+                            "destination_assets": record["destination_assets"],
+                        }
+                    )
+                    continue
+                if rjob and rstate == "done":
+                    same_job = (
+                        rjob.get("engine_version") == engine_version
+                        and rjob.get("source_size") == size
+                        and rjob.get("source_mtime_ns") == mtime_ns
+                    )
+                    if same_job:
+                        summary["skipped_done"] += 1
+                        old_rec = records.get(key)
+                        if old_rec is None:
+                            record["status"] = "done"
+                            records[key] = record
+                            records_changed = True
+                        items.append(
+                            {
+                                "attachment_key": key,
+                                "source_path": str(source_path),
+                                "source_name": source_path.name,
+                                "page_count": page_count,
+                                "priority": record["priority"],
+                                "status": "skipped_done",
+                                "destination_md": record["destination_md"],
+                                "destination_assets": record["destination_assets"],
+                            }
+                        )
+                        continue
+                    try:
+                        _remote_ack(args, key, drop=True)
+                    except Exception as exc:
+                        warnings.append(f"could not discard stale {key}: {exc}")
+                elif rjob and rstate == "error":
+                    try:
+                        _remote_ack(args, key, drop=True)
+                    except Exception as exc:
+                        warnings.append(f"could not discard failed {key}: {exc}")
+
+                manifest = {
+                    "attachment_key": key,
+                    "citekey": asset_name,
+                    "asset_name": asset_name,
+                    "source_name": source_path.name,
+                    "source_path": str(source_path),
+                    "output_dir": str(output_path) if output_path else None,
+                    "cwd": str(cwd),
+                    "source_size": size,
+                    "source_mtime_ns": mtime_ns,
+                    "page_count": page_count,
+                    "engine_version": engine_version,
+                    "queued_at": _now_iso(),
+                    "kind": "single",
+                    "single": True,
+                    "priority": int(getattr(args, "remote_single_priority", 100)),
+                    "pipeline": _remote_pipeline_config(args),
+                }
+                manifest_path = staging_dir / f"{key}.json"
+                _atomic_write_text(
+                    manifest_path,
+                    json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2)
+                    + "\n",
+                )
+                _run_scp(
+                    args,
+                    [str(source_path)],
+                    f"{args.remote_host}:{_remote_join(remote_incoming, f'{key}.pdf')}",
+                )
+                _run_scp(
+                    args,
+                    [str(manifest_path)],
+                    f"{args.remote_host}:{_remote_join(remote_incoming, f'{key}.json')}",
+                    timeout=120.0,
+                )
+                _safe_unlink(manifest_path)
+                record.update(
+                    {
+                        "status": "queued",
+                        "queued_at": manifest["queued_at"],
+                        "pushed_at": _now_iso(),
+                        "pulled_at": None,
+                    }
+                )
+                records[key] = record
+                records_changed = True
+                summary["sent"] += 1
+                items.append(
+                    {
+                        "attachment_key": key,
+                        "source_path": str(source_path),
+                        "source_name": source_path.name,
+                        "page_count": page_count,
+                        "priority": manifest["priority"],
+                        "status": "queued",
+                        "destination_md": record["destination_md"],
+                        "destination_assets": record["destination_assets"],
+                    }
+                )
+            except Exception as exc:
+                summary["errors"] += 1
+                items.append(
+                    {
+                        "attachment_key": key,
+                        "source_path": str(source_path),
+                        "source_name": source_path.name,
+                        "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "destination_md": record["destination_md"],
+                        "destination_assets": record["destination_assets"],
+                    }
+                )
+        if summary["sent"] or summary["skipped_active"]:
+            try:
+                _start_remote_worker(args)
+            except Exception as exc:
+                summary["errors"] += 1
+                warnings.append(f"could not start remote worker: {exc}")
+        if records_changed:
+            _save_single_records(state_dir, records)
+        payload = {
+            "schema": "shadowshelf-single-push-v1",
+            "generated_at": _now_iso(),
+            "cwd": str(cwd),
+            "output_dir": str(output_path) if output_path else None,
+            "summary": summary,
+            "jobs": items,
+            "missing": missing,
+            "warnings": warnings,
+        }
+        _record_action_history(
+            state_dir,
+            "single push",
+            summary,
+            status="ok" if summary["errors"] == 0 else "error",
+            details={
+                "cwd": str(cwd),
+                "output_dir": str(output_path) if output_path else None,
+                "items": [
+                    {
+                        "attachment_key": it.get("attachment_key"),
+                        "source_path": it.get("source_path"),
+                        "status": it.get("status"),
+                    }
+                    for it in items
+                ],
+            },
+        )
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            st = _single_style_fns()
+            out_note = f"  output={output_path}" if output_path else "  output=next to source"
+            print(
+                st["bold"](st["cyan"]("shadowshelf single push"))
+                + "  "
+                + st["dim"](f"cwd={cwd}{out_note}")
+            )
+            for it in items:
+                state = str(it.get("status") or "")
+                if state == "queued":
+                    mark = st["green"]("✓")
+                elif state.startswith("skipped"):
+                    mark = st["yellow"]("○")
+                else:
+                    mark = st["red"]("✗")
+                detail = [
+                    mark,
+                    st["bold"](str(it.get("attachment_key") or "")),
+                    str(it.get("source_name") or ""),
+                    st["dim"](f"{it.get('page_count', 0)}p"),
+                    state,
+                ]
+                print("  " + "  ".join(detail))
+                if it.get("destination_md"):
+                    print("      " + st["dim"]("→ " + str(it.get("destination_md"))))
+                if it.get("error"):
+                    print("      " + st["red"]("✗ " + str(it.get("error"))))
+            for spec in missing:
+                print("  " + st["red"]("✗ missing ") + str(spec))
+            for warning in warnings:
+                print("  " + st["yellow"]("! ") + str(warning))
+            print(
+                "  "
+                + st["bold"](
+                    f"sent={summary['sent']} skipped_active={summary['skipped_active']} "
+                    f"skipped_done={summary['skipped_done']} missing={summary['missing']} "
+                    f"errors={summary['errors']}"
+                )
+            )
+        rc = 0 if summary["errors"] == 0 else 1
+        if getattr(args, "watch", False):
+            _run_watch_single_status(args)
+        return rc
+    except Exception as exc:
+        summary["errors"] += 1
+        payload = {
+            "schema": "shadowshelf-single-push-v1",
+            "generated_at": _now_iso(),
+            "cwd": str(cwd),
+            "output_dir": str(output_path) if output_path else None,
+            "summary": summary,
+            "jobs": items,
+            "missing": missing,
+            "warnings": warnings,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        _record_action_history(
+            state_dir,
+            "single push",
+            summary,
+            status="error",
+            details={"cwd": str(cwd), "output_dir": str(output_path) if output_path else None},
+        )
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            st = _single_style_fns()
+            print(st["bold"](st["cyan"]("shadowshelf single push")))
+            print("  " + st["red"]("✗ FATAL: " + str(payload["error"])))
+        return 1
+    finally:
+        _release_lock(lock_fh)
+
+
+def _single_status_payload(args: argparse.Namespace) -> dict:
+    _resolve_runtime(args)
+    state_dir = Path(args.state_dir).expanduser()
+    records = _load_single_records(state_dir)
+    remote_error: str | None = None
+    remote_status: dict = {}
+    try:
+        remote_status = _remote_json(
+            args, "status", timeout=max(10, min(args.remote_command_timeout, 30))
+        )
+    except Exception as exc:
+        remote_error = f"{type(exc).__name__}: {exc}"
+    remote_by_key = {
+        str(j.get("attachment_key")): j
+        for j in (remote_status.get("jobs") or [])
+        if j.get("attachment_key")
+    }
+    # Include remote-only single jobs if the local record was lost.
+    for key, rjob in remote_by_key.items():
+        if key in records:
+            continue
+        if str(rjob.get("kind") or "") == "single" or rjob.get("single"):
+            source_path = str(rjob.get("source_path") or "")
+            if not source_path:
+                continue
+            records[key] = {
+                "attachment_key": key,
+                "source_path": source_path,
+                "source_name": rjob.get("source_name")
+                or Path(source_path).name,
+                "asset_name": rjob.get("asset_name")
+                or _single_asset_name(Path(source_path)),
+                "md_name": f"{Path(source_path).stem}.md",
+                "output_dir": rjob.get("output_dir"),
+                "cwd": rjob.get("cwd") or "",
+                "status": "queued",
+            }
+    jobs: list[dict] = []
+    for key, record in records.items():
+        rjob = remote_by_key.get(key) or {}
+        destination = _single_destination(record)
+        if rjob:
+            state = str(rjob.get("state") or "queued")
+            paused = bool(rjob.get("paused"))
+            if paused and state == "queued":
+                state = "paused"
+        elif record.get("pulled_at"):
+            state = "pulled"
+        else:
+            state = str(record.get("final_status") or record.get("status") or "unknown")
+        pages_total = int(rjob.get("pages_total") or record.get("page_count") or 0)
+        pages_done = int(rjob.get("pages_done") or 0)
+        if state == "done" and not pages_done:
+            pages_done = pages_total
+        if state == "pulled" and not pages_done:
+            pages_done = pages_total
+        jobs.append(
+            {
+                "attachment_key": key,
+                "source_path": record.get("source_path"),
+                "source_name": record.get("source_name")
+                or Path(str(record.get("source_path") or "")).name,
+                "output_dir": record.get("output_dir"),
+                "cwd": record.get("cwd"),
+                "destination_md": destination["markdown"],
+                "destination_assets": destination["assets"],
+                "asset_name": destination["asset_name"],
+                "state": state,
+                "paused": bool(rjob.get("paused")),
+                "priority": rjob.get("priority", record.get("priority")),
+                "chunks_done": int(rjob.get("chunks_done") or 0),
+                "chunks_total": int(rjob.get("chunks_total") or 0),
+                "pages_done": pages_done,
+                "pages_total": pages_total,
+                "error": rjob.get("error"),
+                "queued_at": rjob.get("queued_at") or record.get("queued_at"),
+                "pulled_at": record.get("pulled_at"),
+            }
+        )
+    order = {
+        "running": 0,
+        "paused": 1,
+        "queued": 2,
+        "error": 3,
+        "done": 4,
+        "pulled": 5,
+    }
+    jobs.sort(
+        key=lambda j: (
+            order.get(str(j.get("state")), 6),
+            str(j.get("queued_at") or ""),
+            str(j.get("attachment_key") or ""),
+        )
+    )
+    counts = {
+        "total": len(jobs),
+        "running": sum(1 for j in jobs if j["state"] == "running"),
+        "queued": sum(1 for j in jobs if j["state"] in ("queued", "paused")),
+        "done": sum(1 for j in jobs if j["state"] == "done"),
+        "pulled": sum(1 for j in jobs if j["state"] == "pulled"),
+        "error": sum(1 for j in jobs if j["state"] == "error"),
+    }
+    counts["other"] = max(
+        0,
+        counts["total"]
+        - counts["running"]
+        - counts["queued"]
+        - counts["done"]
+        - counts["pulled"]
+        - counts["error"],
+    )
+    return {
+        "schema": "shadowshelf-single-status-v1",
+        "generated_at": _now_iso(),
+        "remote_reachable": remote_error is None,
+        "remote_error": remote_error,
+        "summary": counts,
+        "jobs": jobs,
+    }
+
+
+def _render_single_status(args: argparse.Namespace, *, compact_json: bool = False) -> None:
+    payload = _single_status_payload(args)
+    as_json = bool(getattr(args, "json", False))
+    if as_json:
+        if compact_json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    st = _single_style_fns()
+    print(
+        st["bold"](st["cyan"]("shadowshelf single status"))
+        + "  "
+        + st["dim"](str(payload.get("generated_at") or ""))
+    )
+    if not payload.get("remote_reachable"):
+        print("  " + st["red"]("✗ remote unreachable: ") + str(payload.get("remote_error")))
+    counts = payload.get("summary") or {}
+    print(
+        "  "
+        + "  ·  ".join(
+            [
+                st["cyan"](f"◐ {counts.get('running', 0)} running"),
+                st["yellow"](f"○ {counts.get('queued', 0)} queued"),
+                st["magenta"](f"⇣ {counts.get('done', 0)} ready to pull"),
+                st["green"](f"✓ {counts.get('pulled', 0)} pulled"),
+                st["red"](f"✗ {counts.get('error', 0)} errors"),
+            ]
+        )
+    )
+    jobs = payload.get("jobs") or []
+    if not jobs:
+        print("  " + st["dim"]("○ no single-file jobs recorded"))
+        return
+    for job in jobs:
+        print(_render_single_job_line(job, st))
+        if job.get("source_path"):
+            print("      " + st["dim"]("source " + str(job.get("source_path"))))
+    if getattr(args, "watch", False):
+        sys.stdout.flush()
+
+
+def cmd_single_status(args: argparse.Namespace) -> int:
+    if getattr(args, "history", None) is not None:
+        _resolve_runtime(args)
+        _render_action_history(
+            Path(args.state_dir).expanduser(),
+            as_json=bool(getattr(args, "json", False)),
+            limit=int(args.history),
+        )
+        return 0
+    if getattr(args, "watch", False):
+        as_json = bool(getattr(args, "json", False))
+
+        def render(_first: bool) -> None:
+            _render_single_status(args, compact_json=as_json)
+
+        return _watch_loop(args, render)
+    _render_single_status(args)
+    return 0
+
+
+def _run_watch_single_status(args: argparse.Namespace) -> int:
+    ns = argparse.Namespace(**vars(args))
+    ns.command = "single"
+    ns.single_command = "status"
+    ns.watch = True
+    ns.history = None
+    return cmd_single_status(ns)
+
+
+def _single_assets_conflict(assets_target: Path) -> bool:
+    if not assets_target.exists():
+        return False
+    if assets_target.is_file() or assets_target.is_symlink():
+        return True
+    try:
+        return any(
+            p.is_file() or p.is_symlink()
+            for p in assets_target.rglob("*")
+        )
+    except OSError:
+        return True
+
+
+def cmd_single_pull(args: argparse.Namespace) -> int:
+    _resolve_runtime(args)
+    state_dir = Path(args.state_dir).expanduser()
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "history", None) is not None:
+        _render_action_history(
+            state_dir,
+            as_json=as_json,
+            limit=int(args.history),
+        )
+        return 0
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_fh = _acquire_single_lock(state_dir)
+    summary = {
+        "pulled": 0,
+        "skipped_stale": 0,
+        "skipped_conflict": 0,
+        "errors": 0,
+        "remote_done": 0,
+    }
+    if lock_fh is None:
+        summary["busy"] = 1
+        payload = {
+            "schema": "shadowshelf-single-pull-v1",
+            "generated_at": _now_iso(),
+            "summary": summary,
+            "jobs": [],
+            "error": "another single operation is already running",
+        }
+        _record_action_history(state_dir, "single pull", summary, status="error")
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print(
+                "shadowshelf single pull  "
+                + _single_style_fns()["red"]("✗ busy")
+            )
+        return 3
+    fetch_dir = state_dir / "single-fetch"
+    items: list[dict] = []
+    warnings: list[str] = []
+    try:
+        records = _load_single_records(state_dir)
+        records_changed = False
+        engine_version = _engine_fingerprint(args)
+        _remote_mkdirs(args)
+        _upload_remote_scripts(args)
+        status = _remote_json(
+            args, "status", timeout=max(10, min(args.remote_command_timeout, 30))
+        )
+        remote_jobs = [
+            j for j in (status.get("jobs") or [])
+            if str(j.get("state")) == "done"
+        ]
+        single_done: list[dict] = []
+        for rjob in remote_jobs:
+            key = str(rjob.get("attachment_key") or "")
+            if not (
+                key in records
+                or str(rjob.get("kind") or "") == "single"
+                or rjob.get("single")
+                or key.startswith("single-")
+            ):
+                continue
+            if key not in records and rjob.get("source_path"):
+                source_path = Path(str(rjob.get("source_path")))
+                directly = _single_record_for_source(
+                    source_path,
+                    output_dir=(
+                        Path(str(rjob.get("output_dir")))
+                        if rjob.get("output_dir")
+                        else None
+                    ),
+                    cwd=Path(str(rjob.get("cwd") or source_path.parent)),
+                    asset_name=str(
+                        rjob.get("asset_name") or _single_asset_name(source_path)
+                    ),
+                )
+                directly.update(
+                    {
+                        "attachment_key": key,
+                        "priority": rjob.get("priority"),
+                        "engine_version": rjob.get("engine_version"),
+                    }
+                )
+                records[key] = directly
+                records_changed = True
+            single_done.append(rjob)
+        summary["remote_done"] = len(single_done)
+        if getattr(args, "limit", None) is not None:
+            single_done = single_done[: max(0, int(args.limit))]
+        fetch_dir.mkdir(parents=True, exist_ok=True)
+        for job in sorted(single_done, key=lambda j: str(j.get("attachment_key"))):
+            key = str(job.get("attachment_key") or "")
+            item: dict = {
+                "attachment_key": key,
+                "source_path": None,
+                "destination_md": None,
+                "destination_assets": None,
+                "status": "error",
+            }
+            try:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+                    raise ValueError(f"invalid remote key {key!r}")
+                record = records.get(key)
+                if record is None:
+                    raise RuntimeError(f"no local single-file record for {key}")
+                source_path = Path(str(record.get("source_path") or ""))
+                item["source_path"] = str(source_path)
+                destination = _single_destination(record)
+                item["destination_md"] = destination["markdown"]
+                item["destination_assets"] = destination["assets"]
+                source_ok = source_path.exists()
+                if not source_ok:
+                    raise FileNotFoundError(
+                        f"original PDF is missing: {source_path}"
+                    )
+                size, mtime_ns = _source_fingerprint(source_path)
+                if (
+                    job.get("engine_version") != engine_version
+                    or job.get("source_size") != size
+                    or job.get("source_mtime_ns") != mtime_ns
+                ):
+                    try:
+                        _remote_ack(args, key, drop=True)
+                    except Exception:
+                        pass
+                    summary["skipped_stale"] += 1
+                    item["status"] = "skipped_stale"
+                    record["status"] = "stale"
+                    record["final_status"] = "stale"
+                    records[key] = record
+                    records_changed = True
+                    items.append(item)
+                    continue
+                md_target = Path(destination["markdown"])
+                assets_target = Path(destination["assets"])
+                force = bool(getattr(args, "force", False))
+                if not force:
+                    conflicts = []
+                    if md_target.exists():
+                        conflicts.append(str(md_target))
+                    if _single_assets_conflict(assets_target):
+                        conflicts.append(str(assets_target))
+                    if conflicts:
+                        summary["skipped_conflict"] += 1
+                        item["status"] = "skipped_conflict"
+                        item["conflicts"] = conflicts
+                        warnings.append(
+                            f"{key}: refusing to overwrite {', '.join(conflicts)} (use --force)"
+                        )
+                        record["status"] = "conflict"
+                        record["final_status"] = "conflict"
+                        records[key] = record
+                        records_changed = True
+                        items.append(item)
+                        continue
+                remote_out = _remote_join(args.remote_root, "out", f"{key}.md")
+                local_tmp = fetch_dir / f"{key}.md"
+                _run_scp(
+                    args,
+                    [f"{args.remote_host}:{remote_out}"],
+                    str(local_tmp),
+                    timeout=600.0,
+                )
+                body = local_tmp.read_text(encoding="utf-8", errors="replace")
+                assets_zip_name = str(job.get("assets_zip") or f"{key}.assets.zip")
+                remote_zip = _remote_join(args.remote_root, "out", assets_zip_name)
+                local_zip = fetch_dir / f"{key}.assets.zip"
+                _run_scp(
+                    args,
+                    [f"{args.remote_host}:{remote_zip}"],
+                    str(local_zip),
+                    timeout=600.0,
+                )
+                extract_dir = fetch_dir / f"{key}.assets"
+                shutil.rmtree(extract_dir, ignore_errors=True)
+                _extract_assets_zip(local_zip, extract_dir)
+                md_target.parent.mkdir(parents=True, exist_ok=True)
+                if assets_target.exists() and not assets_target.is_dir():
+                    assets_target.unlink()
+                _replace_local_asset_dir(assets_target, extract_dir)
+                _atomic_write_text(md_target, body)
+                record.update(
+                    {
+                        "status": "pulled",
+                        "final_status": "pulled",
+                        "pulled_at": _now_iso(),
+                        "destination_md": destination["markdown"],
+                        "destination_assets": destination["assets"],
+                    }
+                )
+                records[key] = record
+                records_changed = True
+                try:
+                    _remote_ack(args, key, drop=False)
+                except Exception as exc:
+                    warnings.append(f"fetched {key} but could not ack server: {exc}")
+                try:
+                    local_tmp.unlink()
+                except OSError:
+                    pass
+                summary["pulled"] += 1
+                item["status"] = "pulled"
+                items.append(item)
+            except Exception as exc:
+                summary["errors"] += 1
+                item["status"] = "error"
+                item["error"] = f"{type(exc).__name__}: {exc}"
+                items.append(item)
+        shutil.rmtree(fetch_dir, ignore_errors=True)
+        if records_changed:
+            _save_single_records(state_dir, records)
+        payload = {
+            "schema": "shadowshelf-single-pull-v1",
+            "generated_at": _now_iso(),
+            "summary": summary,
+            "jobs": items,
+            "warnings": warnings,
+        }
+        _record_action_history(
+            state_dir,
+            "single pull",
+            summary,
+            status="ok" if summary["errors"] == 0 else "error",
+            details={
+                "cwd": str(Path.cwd()),
+                "items": [
+                    {
+                        "attachment_key": it.get("attachment_key"),
+                        "source_path": it.get("source_path"),
+                        "destination_md": it.get("destination_md"),
+                        "status": it.get("status"),
+                    }
+                    for it in items
+                ],
+            },
+        )
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            st = _single_style_fns()
+            print(
+                st["bold"](st["cyan"]("shadowshelf single pull"))
+                + "  "
+                + st["dim"](str(payload.get("generated_at") or ""))
+            )
+            for it in items:
+                state = str(it.get("status") or "")
+                if state == "pulled":
+                    mark = st["green"]("✓")
+                elif state.startswith("skipped"):
+                    mark = st["yellow"]("○")
+                else:
+                    mark = st["red"]("✗")
+                print(
+                    "  "
+                    + "  ".join(
+                        [
+                            mark,
+                            st["bold"](str(it.get("attachment_key") or "")),
+                            state,
+                        ]
+                    )
+                )
+                if it.get("destination_md"):
+                    print("      " + st["dim"]("→ " + str(it.get("destination_md"))))
+                if it.get("destination_assets"):
+                    print(
+                        "      "
+                        + st["dim"]("assets " + str(it.get("destination_assets")))
+                    )
+                if it.get("error"):
+                    print("      " + st["red"]("✗ " + str(it.get("error"))))
+            for warning in warnings:
+                print("  " + st["yellow"]("! ") + str(warning))
+            print(
+                "  "
+                + st["bold"](
+                    f"pulled={summary['pulled']} skipped_stale={summary['skipped_stale']} "
+                    f"skipped_conflict={summary['skipped_conflict']} "
+                    f"errors={summary['errors']} remote_done={summary['remote_done']}"
+                )
+            )
+        return 0 if summary["errors"] == 0 else 1
+    except Exception as exc:
+        summary["errors"] += 1
+        payload = {
+            "schema": "shadowshelf-single-pull-v1",
+            "generated_at": _now_iso(),
+            "summary": summary,
+            "jobs": items,
+            "warnings": warnings,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        _record_action_history(
+            state_dir,
+            "single pull",
+            summary,
+            status="error",
+            details={"cwd": str(Path.cwd())},
+        )
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            st = _single_style_fns()
+            print(st["bold"](st["cyan"]("shadowshelf single pull")))
+            print("  " + st["red"]("✗ FATAL: " + str(payload["error"])))
+        return 1
+    finally:
+        shutil.rmtree(fetch_dir, ignore_errors=True)
         _release_lock(lock_fh)
 
 
@@ -3887,6 +5246,63 @@ def _render_status_human(
                 )
 
 
+def _watch_interval_seconds(args: argparse.Namespace) -> float:
+    value = getattr(args, "watch_interval", None)
+    if value is None:
+        env_val = os.environ.get("SHADOWSHELF_WATCH_INTERVAL")
+        try:
+            value = float(env_val) if env_val not in (None, "") else 5.0
+        except (TypeError, ValueError):
+            value = 5.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        seconds = 5.0
+    return max(0.0, seconds)
+
+
+def _watch_loop(args: argparse.Namespace, render_once) -> int:
+    """Repeat render_once until interrupted with Ctrl-C."""
+    first = True
+    as_json = bool(getattr(args, "json", False))
+    try:
+        while True:
+            if (
+                not first
+                and not as_json
+                and sys.stdout.isatty()
+            ):
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
+            render_once(first)
+            first = False
+            interval = _watch_interval_seconds(args)
+            if interval > 0:
+                time.sleep(interval)
+    except KeyboardInterrupt:
+        if not as_json:
+            try:
+                print()
+            except Exception:
+                pass
+        return 0
+
+
+def _status_namespace_from(args: argparse.Namespace) -> argparse.Namespace:
+    ns = argparse.Namespace(**vars(args))
+    ns.command = "status"
+    ns.simple = False
+    ns.remote = False
+    ns.performance = False
+    ns.watch = True
+    ns.history = None
+    return ns
+
+
+def _run_watch_status(args: argparse.Namespace) -> int:
+    return cmd_status(_status_namespace_from(args))
+
+
 def _collect_status_data(args: argparse.Namespace) -> dict:
     _resolve_runtime(args)
     state_dir = Path(args.state_dir).expanduser()
@@ -4027,7 +5443,7 @@ def _collect_status_data(args: argparse.Namespace) -> dict:
     }
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def _render_status_once(args: argparse.Namespace, *, compact_json: bool = False) -> None:
     data = _collect_status_data(args)
     remote_only = bool(getattr(args, "remote", False))
     as_json = bool(getattr(args, "json", False))
@@ -4036,10 +5452,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     if simple:
         if as_json:
             payload = _status_simple_data(data, remote_only=remote_only)
-            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            if compact_json:
+                print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
+            else:
+                print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         else:
             _render_status_simple(data, remote_only=remote_only)
-        return 0
+        return
     if as_json:
         if remote_only:
             payload = {
@@ -4051,9 +5470,33 @@ def cmd_status(args: argparse.Namespace) -> int:
             }
         else:
             payload = data
-        print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
-        return 0
+        if compact_json:
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        return
     _render_status_human(data, remote_only=remote_only, performance=performance)
+    if getattr(args, "watch", False):
+        sys.stdout.flush()
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if getattr(args, "history", None) is not None:
+        _resolve_runtime(args)
+        _render_action_history(
+            Path(args.state_dir).expanduser(),
+            as_json=bool(getattr(args, "json", False)),
+            limit=int(args.history),
+        )
+        return 0
+    if getattr(args, "watch", False):
+        as_json = bool(getattr(args, "json", False))
+
+        def render(_first: bool) -> None:
+            _render_status_once(args, compact_json=as_json)
+
+        return _watch_loop(args, render)
+    _render_status_once(args)
     return 0
 
 
@@ -4130,6 +5573,38 @@ def _add_path_args(parser: argparse.ArgumentParser, *, zotero: bool = True) -> N
         parser.add_argument("--zotero-dir", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--state-dir", default=None)
+
+
+def _add_watch_history_args(
+    parser: argparse.ArgumentParser, *, add_json: bool = True
+) -> None:
+    parser.add_argument(
+        "--watch",
+        "-w",
+        action="store_true",
+        help="keep refreshing status at regular intervals (Ctrl-C to stop)",
+    )
+    parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=None,
+        help="seconds between watch refreshes (default: config watch.interval or 5)",
+    )
+    if add_json:
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            help="emit machine-readable JSON",
+        )
+    parser.add_argument(
+        "--history",
+        nargs="?",
+        const=20,
+        default=None,
+        type=int,
+        metavar="N",
+        help="show invocation history (optionally the N most recent entries)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4219,6 +5694,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include remote per-chunk performance history (implies remote query with --performance)",
     )
+    _add_watch_history_args(st, add_json=False)
     st.set_defaults(func=cmd_status)
 
     doc = sub.add_parser("doctor", help="check local dependencies and paths")
@@ -4237,6 +5713,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pu.add_argument("--no-images", action="store_true", default=None)
     pu.add_argument("--no-image-ocr", action="store_true", default=None)
+    _add_watch_history_args(pu)
     pu.add_argument("--verbose", action="store_true")
     pu.add_argument("--quiet", action="store_true")
     pu.set_defaults(func=cmd_push)
@@ -4252,9 +5729,55 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pl.add_argument("--no-images", action="store_true", default=None)
     pl.add_argument("--no-image-ocr", action="store_true", default=None)
+    _add_watch_history_args(pl)
     pl.add_argument("--verbose", action="store_true")
     pl.add_argument("--quiet", action="store_true")
     pl.set_defaults(func=cmd_pull)
+
+    single = sub.add_parser(
+        "single", help="convert specific PDF files using the same remote conversion pipeline"
+    )
+    ssub = single.add_subparsers(dest="single_command", required=True)
+
+    sp = ssub.add_parser("push", help="enqueue specific PDF files for remote conversion")
+    _add_path_args(sp, zotero=False)
+    sp.add_argument(
+        "files",
+        nargs="*",
+        help="PDF files, folders or globs (default: *.pdf in the current directory)",
+    )
+    sp.add_argument(
+        "--output",
+        default=None,
+        help="destination folder for converted markdown/assets (default: next to source PDF)",
+    )
+    _add_watch_history_args(sp)
+    sp.add_argument("--verbose", action="store_true")
+    sp.add_argument("--quiet", action="store_true")
+    sp.set_defaults(func=cmd_single_push)
+
+    ss = ssub.add_parser("status", help="show progress of single-file conversions")
+    _add_path_args(ss, zotero=False)
+    _add_watch_history_args(ss)
+    ss.set_defaults(func=cmd_single_status)
+
+    sl = ssub.add_parser("pull", help="fetch completed single-file conversions")
+    _add_path_args(sl, zotero=False)
+    sl.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing markdown/assets instead of refusing",
+    )
+    sl.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="limit pulled conversions (testing)",
+    )
+    _add_watch_history_args(sl)
+    sl.add_argument("--verbose", action="store_true")
+    sl.add_argument("--quiet", action="store_true")
+    sl.set_defaults(func=cmd_single_pull)
     return parser
 
 

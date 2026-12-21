@@ -184,6 +184,35 @@ matches are discarded instead of pulled. Use `--only KEY`, `--limit N`,
 `--force` (push), `--no-images`/`--no-image-ocr` when explicitly desired, and
 `--verbose`/`--quiet` as needed.
 
+`push -w`/`push --watch` runs the normal push and then immediately switches to
+a live-refreshing `status --watch`. `status --watch` refreshes the normal
+status view at the configured interval (`watch.interval`, default 5 seconds;
+`--watch-interval` overrides per invocation) until Ctrl-C. `pull --watch` is
+accepted and ignored. `--history` on `push` and `pull` shows the invocation log
+(newest first); `--history=N` limits it to the N most recent actions. The log
+is stored in `<state_dir>/action-history.jsonl`.
+
+Single PDFs can be converted through the same remote worker pipeline without
+going through the Zotero library:
+
+```sh
+shadowshelf single push paper.pdf other.pdf --output /tmp/out
+shadowshelf single push 'drafts/*.pdf'        # defaults to *.pdf in cwd
+shadowshelf single status --watch
+shadowshelf single pull                       # next to each source PDF
+shadowshelf single pull --force               # allow overwriting outputs
+```
+
+Single jobs are queued with a higher priority than Zotero jobs (defaults:
+`single: 100`, `zotero: 10`), after any previously queued single jobs. A running
+job only yields at its next chunk boundary, so enqueuing a single file never
+interrupts or slows an in-flight chunk. Pull places `file.md` and
+`assets/file/` next to the source PDF, or in the `--output` directory recorded
+at push time; existing outputs are never silently overwritten without
+`--force`. `single push`, `single status` and `single pull` all accept
+`--watch`/`-w`, `--json` and `--history[=N]` (plus `--history` on the history
+view).
+
 Remote load is tuned in the configuration file:
 
 ```yaml
@@ -195,6 +224,11 @@ remote:
   threads: 8          # Docling CPU threads per worker (i7-10700 has 16 logical CPUs)
   batch_size: 2       # Docling batch size per worker (6 GB VRAM GPU)
   priority: below_normal   # normal | below_normal | idle (Windows priority class)
+  priorities:
+    zotero: 10        # higher number = runs first
+    single: 100       # `single push` jobs preempt Zotero jobs at chunk boundaries
+watch:
+  interval: 5.0       # seconds between --watch refreshes
 ```
 
 Workers claim jobs with per-key locks so multiple workers never duplicate
@@ -274,6 +308,13 @@ shadowshelf status --simple         # grep-friendly minimal status
 shadowshelf status --simple --json  # minimal machine-readable JSON
 shadowshelf status --json           # full machine-readable status JSON
 shadowshelf status --remote --performance  # remote only + chunk performance history
+shadowshelf status --watch          # live-refreshing status
+shadowshelf push --watch            # push, then live-refreshing status
+shadowshelf push --history=10       # recent push/pull invocations
+shadowshelf pull --history          # same action history
+shadowshelf single push paper.pdf --output out/  # convert specific PDFs
+shadowshelf single status --json --watch         # machine-readable live progress
+shadowshelf single pull --force                  # fetch, overwrite if needed
 shadowshelf doctor                  # check paths and local tools/models
 ```
 
