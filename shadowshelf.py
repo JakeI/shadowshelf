@@ -26,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
@@ -3726,7 +3727,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
         _release_lock(lock_fh)
 
 
-def _single_style_fns():
+def _style_fns():
     color = _status_use_color()
 
     def c(text: str, code: str) -> str:
@@ -3742,6 +3743,10 @@ def _single_style_fns():
         "cyan": lambda s: c(str(s), "36"),
         "magenta": lambda s: c(str(s), "35"),
     }
+
+
+def _single_style_fns():
+    return _style_fns()
 
 
 def _render_single_job_line(job: dict, style: dict) -> str:
@@ -5663,12 +5668,488 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+class _StyledHelpParser(argparse.ArgumentParser):
+    def format_help(self) -> str:
+        return _render_help_human(self)
+
+    def print_help(self, file=None) -> None:
+        if file is None:
+            file = sys.stdout
+        self._print_message(self.format_help(), file)
+
+
+def _add_help_subparser(
+    parent: argparse.ArgumentParser,
+    sub_action: argparse._SubParsersAction,
+    name: str,
+    help_text: str,
+    **kwargs,
+) -> argparse.ArgumentParser:
+    child = sub_action.add_parser(
+        name,
+        help=help_text,
+        description=help_text,
+        **kwargs,
+    )
+    child._shadowshelf_path = list(
+        getattr(parent, "_shadowshelf_path", [])
+    ) + [name]
+    return child
+
+
+def _subparsers_action(
+    parser: argparse.ArgumentParser,
+) -> argparse._SubParsersAction | None:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action
+    return None
+
+
+def _subcommand_help_texts(
+    sub_action: argparse._SubParsersAction,
+) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for entry in getattr(sub_action, "_choices_actions", []) or []:
+        name = getattr(entry, "dest", None) or getattr(entry, "metavar", None)
+        if name:
+            texts[str(name)] = str(getattr(entry, "help", "") or "")
+    return texts
+
+
+def _ordered_option_flags(action: argparse.Action) -> list[str]:
+    flags = list(action.option_strings)
+    short = [f for f in flags if not f.startswith("--")]
+    long = [f for f in flags if f.startswith("--")]
+    return short + long
+
+
+def _action_takes_value(action: argparse.Action) -> bool:
+    if isinstance(action, (argparse._HelpAction, argparse._VersionAction)):
+        return False
+    return action.nargs != 0
+
+
+def _usage_lines(parser: argparse.ArgumentParser) -> list[str]:
+    raw_lines = parser.format_usage().rstrip("\n").splitlines()
+    if not raw_lines:
+        return []
+    prefix = "usage: "
+    if raw_lines[0].startswith(prefix):
+        raw_lines[0] = raw_lines[0][len(prefix) :]
+        trimmed = []
+        for line in raw_lines[1:]:
+            if line.startswith(" " * len(prefix)):
+                trimmed.append(line[len(prefix) :])
+            else:
+                trimmed.append(line.lstrip())
+        raw_lines[1:] = trimmed
+    return raw_lines
+
+
+def _plain_usage(parser: argparse.ArgumentParser) -> str:
+    return " ".join(line.strip() for line in _usage_lines(parser))
+
+
+def _json_safe_default(value):
+    if value is argparse.SUPPRESS:
+        return None
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    try:
+        json.dumps(value)
+        return value
+    except Exception:
+        return str(value)
+
+
+def _action_help_dict(action: argparse.Action) -> dict:
+    flags = _ordered_option_flags(action) if action.option_strings else []
+    choices = None
+    if action.choices is not None and not isinstance(action.choices, dict):
+        try:
+            choices = [str(choice) for choice in action.choices]
+        except TypeError:
+            choices = None
+    help_text = (
+        ""
+        if action.help in (None, argparse.SUPPRESS)
+        else str(action.help)
+    )
+    nargs = action.nargs
+    return {
+        "name": action.dest,
+        "kind": "option" if action.option_strings else "positional",
+        "flags": flags,
+        "help": help_text,
+        "required": bool(action.required),
+        "takes_value": _action_takes_value(action),
+        "nargs": nargs,
+        "metavar": action.metavar if isinstance(action.metavar, str) else None,
+        "choices": choices,
+        "default": _json_safe_default(action.default),
+        "repeatable": isinstance(action, argparse._AppendAction)
+        or action.nargs in ("+", "*"),
+    }
+
+
+def _help_parser_details(
+    parser: argparse.ArgumentParser,
+    path: list[str] | None = None,
+) -> dict:
+    path = list(path or [])
+    options: list[dict] = []
+    arguments: list[dict] = []
+    subcommands: list[dict] = []
+    sub_action = _subparsers_action(parser)
+    if sub_action is not None:
+        texts = _subcommand_help_texts(sub_action)
+        for name, sub in (sub_action.choices or {}).items():
+            description = str(sub.description or texts.get(name) or "")
+            subcommands.append(
+                {
+                    "name": name,
+                    "command": str(sub.prog),
+                    "description": description,
+                    "usage": _plain_usage(sub),
+                    "arguments": [
+                        _action_help_dict(a)
+                        for a in sub._actions
+                        if not a.option_strings
+                        and not isinstance(a, argparse._SubParsersAction)
+                        and a.help is not argparse.SUPPRESS
+                    ],
+                    "options": [
+                        _action_help_dict(a)
+                        for a in sub._actions
+                        if a.option_strings
+                        and a.help is not argparse.SUPPRESS
+                    ],
+                    "subcommands": _nested_subcommand_summaries(sub, path + [name]),
+                }
+            )
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            continue
+        if action.help is argparse.SUPPRESS:
+            continue
+        item = _action_help_dict(action)
+        if action.option_strings:
+            options.append(item)
+        else:
+            arguments.append(item)
+    return {
+        "description": str(parser.description or ""),
+        "usage": _plain_usage(parser),
+        "arguments": arguments,
+        "options": options,
+        "subcommands": subcommands,
+    }
+
+
+def _nested_subcommand_summaries(
+    parser: argparse.ArgumentParser,
+    path: list[str],
+) -> list[dict]:
+    sub_action = _subparsers_action(parser)
+    if sub_action is None:
+        return []
+    texts = _subcommand_help_texts(sub_action)
+    result: list[dict] = []
+    for name, sub in (sub_action.choices or {}).items():
+        result.append(
+            {
+                "name": name,
+                "command": str(sub.prog),
+                "description": str(sub.description or texts.get(name) or ""),
+                "usage": _plain_usage(sub),
+                "arguments": [
+                    _action_help_dict(a)
+                    for a in sub._actions
+                    if not a.option_strings
+                    and not isinstance(a, argparse._SubParsersAction)
+                    and a.help is not argparse.SUPPRESS
+                ],
+                "options": [
+                    _action_help_dict(a)
+                    for a in sub._actions
+                    if a.option_strings and a.help is not argparse.SUPPRESS
+                ],
+                "subcommands": _nested_subcommand_summaries(sub, path + [name]),
+            }
+        )
+    return result
+
+
+def _help_payload(
+    parser: argparse.ArgumentParser,
+    path: list[str] | None = None,
+) -> dict:
+    resolved_path = list(path or getattr(parser, "_shadowshelf_path", []) or [])
+    details = _help_parser_details(parser, resolved_path)
+    return {
+        "schema": "shadowshelf-help-v1",
+        "command": str(parser.prog),
+        "path": resolved_path,
+        **details,
+    }
+
+
+def _action_display_label(action: argparse.Action) -> str:
+    if action.option_strings:
+        label = ", ".join(_ordered_option_flags(action))
+        if _action_takes_value(action):
+            meta = action.metavar
+            if not isinstance(meta, str):
+                meta = action.dest.upper() if action.dest else "VALUE"
+            if action.nargs == "?":
+                part = f"[{meta}]"
+            elif action.nargs in ("*", "+"):
+                part = f"[{meta} ...]"
+            else:
+                part = meta
+            label += " " + part
+        return label
+    name = action.metavar if isinstance(action.metavar, str) else str(action.dest)
+    if action.nargs in ("*", "+"):
+        name += " ..."
+    elif action.nargs == "?":
+        name = f"[{name}]"
+    return name
+
+
+def _wrap_help_text(text: str, width: int) -> list[str]:
+    lines: list[str] = []
+    for paragraph in str(text).splitlines() or [""]:
+        wrapped = textwrap.wrap(paragraph, width=max(10, width)) or [""]
+        lines.extend(wrapped)
+    return lines
+
+
+def _append_help_rows(
+    lines: list[str],
+    rows: list[tuple[str, str, str]],
+    width: int,
+    *,
+    indent: int = 2,
+    max_label: int = 34,
+) -> None:
+    if not rows:
+        return
+    label_width = min(max((len(plain) for plain, _, _ in rows), default=0), max_label)
+    desc_col = indent + label_width + 2
+    desc_width = max(24, width - desc_col)
+    for plain, styled, text in rows:
+        if len(plain) <= label_width:
+            wrapped = _wrap_help_text(text, desc_width) if text else [""]
+            first = " " * indent + styled
+            if wrapped[0]:
+                first += " " * (label_width - len(plain) + 2) + wrapped[0]
+            lines.append(first.rstrip())
+            for continuation in wrapped[1:]:
+                if continuation:
+                    lines.append((" " * desc_col + continuation).rstrip())
+        else:
+            wrapped = _wrap_help_text(text, max(24, width - indent - 4)) if text else [""]
+            lines.append(" " * indent + styled)
+            for continuation in wrapped:
+                if continuation:
+                    lines.append((" " * (indent + 4) + continuation).rstrip())
+
+
+def _render_help_human(parser: argparse.ArgumentParser) -> str:
+    st = _style_fns()
+    width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+    path = list(getattr(parser, "_shadowshelf_path", []) or [])
+    lines: list[str] = []
+    title = st["bold"](st["cyan"]("shadowshelf help"))
+    if path:
+        title += "  " + st["bold"](" ".join(path))
+    lines.append(title)
+    description = str(parser.description or "").strip()
+    if description:
+        for desc_line in _wrap_help_text(description, max(24, width - 2)):
+            lines.append("  " + desc_line)
+
+    def heading(label: str) -> str:
+        return st["bold"](st["cyan"](f"▸ {label}"))
+
+    lines.append("")
+    lines.append(heading("Usage"))
+    for usage_line in _usage_lines(parser):
+        lines.append(("  " + usage_line).rstrip())
+
+    sub_action = _subparsers_action(parser)
+    if sub_action is not None:
+        texts = _subcommand_help_texts(sub_action)
+        rows: list[tuple[str, str, str]] = []
+        for name, sub in (sub_action.choices or {}).items():
+            text = texts.get(name) or str(sub.description or "")
+            nested = _subparsers_action(sub)
+            if nested is not None:
+                nested_names = ", ".join((nested.choices or {}).keys())
+                if nested_names:
+                    text = f"{text} — {nested_names}" if text else nested_names
+            plain = f"● {name}"
+            styled = f"{st['cyan']('●')} {st['bold'](name)}"
+            rows.append((plain, styled, text))
+        lines.append("")
+        lines.append(heading("Commands"))
+        _append_help_rows(lines, rows, width)
+
+    argument_rows: list[tuple[str, str, str]] = []
+    option_rows: list[tuple[str, str, str]] = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            continue
+        if action.help is argparse.SUPPRESS:
+            continue
+        label = _action_display_label(action)
+        text = "" if action.help in (None, argparse.SUPPRESS) else str(action.help)
+        if action.option_strings:
+            option_rows.append((label, st["cyan"](label), text))
+        else:
+            plain = f"● {label}"
+            styled = f"{st['yellow']('●')} {st['bold'](label)}"
+            argument_rows.append((plain, styled, text))
+    if argument_rows:
+        lines.append("")
+        lines.append(heading("Arguments"))
+        _append_help_rows(lines, argument_rows, width)
+    if option_rows:
+        lines.append("")
+        lines.append(heading("Options"))
+        _append_help_rows(lines, option_rows, width)
+
+    lines.append("")
+    lines.append(
+        "  "
+        + st["dim"](
+            "Tip: add --json (e.g. `shadowshelf help --json`) for machine-readable help."
+        )
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _scan_help_target(
+    parser: argparse.ArgumentParser,
+    tokens: list[str],
+) -> tuple[argparse.ArgumentParser, list[str]]:
+    target = parser
+    path: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            break
+        if token in ("-h", "--help", "--json"):
+            index += 1
+            continue
+        if token.startswith("-") and token != "-":
+            flag = token.split("=", 1)[0]
+            action = None
+            for candidate in target._actions:
+                if flag in candidate.option_strings:
+                    action = candidate
+                    break
+            if (
+                action is not None
+                and "=" not in token
+                and _action_takes_value(action)
+                and index + 1 < len(tokens)
+            ):
+                next_token = tokens[index + 1]
+                if action.nargs == "?":
+                    if not next_token.startswith("-"):
+                        index += 1
+                else:
+                    index += 1
+            index += 1
+            continue
+        sub_action = _subparsers_action(target)
+        if sub_action is not None:
+            choices = sub_action.choices or {}
+            if token in choices:
+                target = choices[token]
+                path.append(token)
+                index += 1
+                continue
+            raise ValueError(f"unknown command: {token}")
+        index += 1
+    return target, path
+
+
+def _extract_help_invocation(
+    argv: list[str] | None,
+) -> tuple[list[str], bool] | None:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    help_flag = False
+    for token in tokens:
+        if token == "--":
+            break
+        if token in ("-h", "--help"):
+            help_flag = True
+            break
+    help_command = bool(tokens) and tokens[0] == "help"
+    if not (help_flag or help_command):
+        return None
+    scan = tokens[1:] if help_command else tokens
+    json_requested = False
+    for token in scan:
+        if token == "--":
+            break
+        if token == "--json":
+            json_requested = True
+            break
+    return scan, json_requested
+
+
+def cmd_help(args: argparse.Namespace) -> int:
+    parser = build_parser()
+    topic = list(getattr(args, "topic", None) or [])
+    try:
+        target, path = _scan_help_target(parser, topic)
+    except ValueError as exc:
+        print(f"shadowshelf: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                _help_payload(target, path),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        target.print_help()
+    return 0
+
+
 def _add_path_args(parser: argparse.ArgumentParser, *, zotero: bool = True) -> None:
-    parser.add_argument("--config", default=None, help="YAML config path (default: ~/.config/shadowshelf/config.yml)")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="YAML config path (default: ~/.config/shadowshelf/config.yml)",
+    )
     if zotero:
-        parser.add_argument("--zotero-dir", default=None)
-    parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--state-dir", default=None)
+        parser.add_argument(
+            "--zotero-dir",
+            default=None,
+            help="Zotero data directory (default from config)",
+        )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="output mirror directory (default from config)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="state directory (default from config)",
+    )
 
 
 def _add_watch_history_args(
@@ -5703,14 +6184,33 @@ def _add_watch_history_args(
     )
 
 
+def _add_log_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="show verbose progress output",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="suppress non-error output",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _StyledHelpParser(
         prog="shadowshelf",
         description="Differential Markdown mirror of local document libraries.",
     )
+    parser._shadowshelf_path = []
     sub = parser.add_subparsers(dest="command", required=True)
 
-    up = sub.add_parser("update", help="update the mirror locally with Docling (differential)")
+    up = _add_help_subparser(
+        parser,
+        sub,
+        "update",
+        "update the mirror locally with Docling (differential)",
+    )
     _add_path_args(up)
     up.add_argument(
         "--jobs",
@@ -5764,11 +6264,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="extract figure PNGs without Tesseract OCR sidecars",
     )
-    up.add_argument("--verbose", action="store_true")
-    up.add_argument("--quiet", action="store_true")
+    _add_log_args(up)
     up.set_defaults(func=cmd_update)
 
-    st = sub.add_parser("status", help="show local mirror and remote server status")
+    st = _add_help_subparser(
+        parser,
+        sub,
+        "status",
+        "show local mirror and remote server status",
+    )
     _add_path_args(st, zotero=False)
     st.add_argument(
         "--json",
@@ -5793,11 +6297,21 @@ def build_parser() -> argparse.ArgumentParser:
     _add_watch_history_args(st, add_json=False)
     st.set_defaults(func=cmd_status)
 
-    doc = sub.add_parser("doctor", help="check local dependencies and paths")
+    doc = _add_help_subparser(
+        parser,
+        sub,
+        "doctor",
+        "check local dependencies and paths",
+    )
     _add_path_args(doc)
     doc.set_defaults(func=cmd_doctor)
 
-    pu = sub.add_parser("push", help="upload PDFs needing conversion and start remote GPU conversion")
+    pu = _add_help_subparser(
+        parser,
+        sub,
+        "push",
+        "upload PDFs needing conversion and start remote GPU conversion",
+    )
     _add_path_args(pu)
     pu.add_argument("--force", action="store_true", help="push even if locally up to date")
     pu.add_argument("--limit", type=int, default=None, help="limit uploads (testing)")
@@ -5807,14 +6321,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="only push matching citekey/attachment key/file (repeatable)",
     )
-    pu.add_argument("--no-images", action="store_true", default=None)
-    pu.add_argument("--no-image-ocr", action="store_true", default=None)
+    pu.add_argument(
+        "--no-images",
+        action="store_true",
+        default=None,
+        help="disable figure extraction/assets",
+    )
+    pu.add_argument(
+        "--no-image-ocr",
+        action="store_true",
+        default=None,
+        help="extract figure PNGs without Tesseract OCR sidecars",
+    )
     _add_watch_history_args(pu)
-    pu.add_argument("--verbose", action="store_true")
-    pu.add_argument("--quiet", action="store_true")
+    _add_log_args(pu)
     pu.set_defaults(func=cmd_push)
 
-    pl = sub.add_parser("pull", help="fetch completed remote conversions into the local mirror")
+    pl = _add_help_subparser(
+        parser,
+        sub,
+        "pull",
+        "fetch completed remote conversions into the local mirror",
+    )
     _add_path_args(pl)
     pl.add_argument("--limit", type=int, default=None, help="limit pulled conversions (testing)")
     pl.add_argument(
@@ -5823,19 +6351,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="only pull matching citekey/attachment key/file (repeatable)",
     )
-    pl.add_argument("--no-images", action="store_true", default=None)
-    pl.add_argument("--no-image-ocr", action="store_true", default=None)
+    pl.add_argument(
+        "--no-images",
+        action="store_true",
+        default=None,
+        help="disable figure extraction/assets",
+    )
+    pl.add_argument(
+        "--no-image-ocr",
+        action="store_true",
+        default=None,
+        help="extract figure PNGs without Tesseract OCR sidecars",
+    )
     _add_watch_history_args(pl)
-    pl.add_argument("--verbose", action="store_true")
-    pl.add_argument("--quiet", action="store_true")
+    _add_log_args(pl)
     pl.set_defaults(func=cmd_pull)
 
-    single = sub.add_parser(
-        "single", help="convert specific PDF files using the same remote conversion pipeline"
+    single = _add_help_subparser(
+        parser,
+        sub,
+        "single",
+        "convert specific PDF files using the same remote conversion pipeline",
     )
     ssub = single.add_subparsers(dest="single_command", required=True)
 
-    sp = ssub.add_parser("push", help="enqueue specific PDF files for remote conversion")
+    sp = _add_help_subparser(
+        single,
+        ssub,
+        "push",
+        "enqueue specific PDF files for remote conversion",
+    )
     _add_path_args(sp, zotero=False)
     sp.add_argument(
         "files",
@@ -5848,16 +6393,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="destination folder for converted markdown/assets (default: next to source PDF)",
     )
     _add_watch_history_args(sp)
-    sp.add_argument("--verbose", action="store_true")
-    sp.add_argument("--quiet", action="store_true")
+    _add_log_args(sp)
     sp.set_defaults(func=cmd_single_push)
 
-    ss = ssub.add_parser("status", help="show progress of single-file conversions")
+    ss = _add_help_subparser(
+        single,
+        ssub,
+        "status",
+        "show progress of single-file conversions",
+    )
     _add_path_args(ss, zotero=False)
     _add_watch_history_args(ss)
     ss.set_defaults(func=cmd_single_status)
 
-    sl = ssub.add_parser("pull", help="fetch completed single-file conversions")
+    sl = _add_help_subparser(
+        single,
+        ssub,
+        "pull",
+        "fetch completed single-file conversions",
+    )
     _add_path_args(sl, zotero=False)
     sl.add_argument(
         "--force",
@@ -5871,14 +6425,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="limit pulled conversions (testing)",
     )
     _add_watch_history_args(sl)
-    sl.add_argument("--verbose", action="store_true")
-    sl.add_argument("--quiet", action="store_true")
+    _add_log_args(sl)
     sl.set_defaults(func=cmd_single_pull)
+
+    hp = _add_help_subparser(
+        parser,
+        sub,
+        "help",
+        "show help for a command (use --json for machine-readable output)",
+    )
+    hp.add_argument(
+        "topic",
+        nargs="*",
+        metavar="command",
+        help="command path, for example: single push",
+    )
+    hp.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON help",
+    )
+    hp.set_defaults(func=cmd_help)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    help_request = _extract_help_invocation(argv)
+    if help_request is not None:
+        tokens, as_json = help_request
+        try:
+            target, path = _scan_help_target(parser, tokens)
+        except ValueError as exc:
+            print(f"shadowshelf: {exc}", file=sys.stderr)
+            return 2
+        if as_json:
+            print(
+                json.dumps(
+                    _help_payload(target, path),
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            target.print_help()
+        return 0
     args = parser.parse_args(argv)
     return int(args.func(args))
 

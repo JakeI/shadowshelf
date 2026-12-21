@@ -888,5 +888,92 @@ class BacklogTests(unittest.TestCase):
 
 
 
+class HelpTests(unittest.TestCase):
+    def test_help_human_uses_unicode_style_and_color_controls(self):
+        with mock.patch.dict(os.environ, {"SHADOWSHELF_COLOR": "never"}):
+            rc, out = capture_stdout(lambda: shadowshelf.main(["--help"]))
+        self.assertEqual(rc, 0)
+        self.assertIn("shadowshelf help", out)
+        self.assertIn("▸ Usage", out)
+        self.assertIn("▸ Commands", out)
+        self.assertIn("● update", out)
+        self.assertNotIn("\x1b[", out)
+        self.assertNotIn("usage:", out)
+
+        with mock.patch.dict(os.environ, {"SHADOWSHELF_COLOR": "always"}):
+            rc, colored = capture_stdout(
+                lambda: shadowshelf.main(["help", "single", "push"])
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("\x1b[", colored)
+        self.assertIn("shadowshelf help", colored)
+        self.assertIn("single push", colored)
+        self.assertIn("▸ Arguments", colored)
+        self.assertIn("files ...", colored)
+        self.assertIn("--output OUTPUT", colored)
+        self.assertIn("Usage", colored)
+
+    def test_help_json_root_and_nested_commands(self):
+        rc, out = capture_stdout(lambda: shadowshelf.main(["help", "--json"]))
+        self.assertEqual(rc, 0)
+        root = json.loads(out)
+        self.assertEqual(root["schema"], "shadowshelf-help-v1")
+        self.assertEqual(root["path"], [])
+        names = [c["name"] for c in root["subcommands"]]
+        self.assertIn("update", names)
+        self.assertIn("single", names)
+        self.assertIn("help", names)
+        single = next(c for c in root["subcommands"] if c["name"] == "single")
+        self.assertEqual(
+            [c["name"] for c in single["subcommands"]], ["push", "status", "pull"]
+        )
+        self.assertTrue(
+            any(opt["flags"] == ["-h", "--help"] for opt in root["options"])
+        )
+
+        rc, out2 = capture_stdout(
+            lambda: shadowshelf.main(["status", "--help", "--json"])
+        )
+        self.assertEqual(rc, 0)
+        status_help = json.loads(out2)
+        self.assertEqual(status_help["path"], ["status"])
+        self.assertEqual(status_help["command"], "shadowshelf status")
+        self.assertIn(
+            "--remote", [opt["flags"][0] for opt in status_help["options"]]
+        )
+
+        rc, out3 = capture_stdout(
+            lambda: shadowshelf.main(["single", "push", "--help", "--json"])
+        )
+        self.assertEqual(rc, 0)
+        push_help = json.loads(out3)
+        self.assertEqual(push_help["path"], ["single", "push"])
+        self.assertEqual(push_help["arguments"][0]["name"], "files")
+        self.assertTrue(push_help["arguments"][0]["repeatable"])
+        option_names = [opt["name"] for opt in push_help["options"]]
+        self.assertIn("output", option_names)
+        self.assertIn("json", option_names)
+
+        rc, out4 = capture_stdout(
+            lambda: shadowshelf.main(["help", "single", "push", "--json"])
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out4)["path"], ["single", "push"])
+
+    def test_parser_help_action_is_styled_too(self):
+        parser = shadowshelf.build_parser()
+        buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"SHADOWSHELF_COLOR": "never"}
+        ), contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as caught:
+                parser.parse_args(["single", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        out = buf.getvalue()
+        self.assertIn("shadowshelf help  single", out)
+        self.assertIn("▸ Commands", out)
+        self.assertIn("● push", out)
+
+
 if __name__ == "__main__":
     unittest.main()

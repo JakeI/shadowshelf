@@ -294,6 +294,16 @@ optional offload. When in doubt, inspect the per-chunk timings in
 From the repository, prefix commands with `uv run`; if installed with `uv tool
 install`, invoke `shadowshelf` directly.
 
+Help output uses the same unicode/ANSI styling as status (controlled by
+`SHADOWSHELF_COLOR`/`NO_COLOR`) and can be queried as JSON:
+
+```sh
+shadowshelf help                      # styled overview
+shadowshelf help single push          # styled help for a subcommand
+shadowshelf help --json               # machine-readable command tree and options
+shadowshelf single push --help --json # machine-readable help for one command
+```
+
 ```sh
 shadowshelf update --quiet          # local differential refresh
 shadowshelf update --only KEY       # refresh matching attachment/parent/citekey/file
